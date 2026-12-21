@@ -103,11 +103,23 @@ export function createKuroco(options: KurocoOptions): Kuroco {
     }
   }
 
-  /** stage へ書き切ってから rename で公開する。replace の時は、破損した既存の dir を退けてから置き換える。 */
-  function publish(files: PackFile[], dir: string, replace: boolean): void {
+  /**
+   * stage へ書き切ってから rename で公開する。replace の時は、破損した既存の dir を退けてから置き換える。
+   * valid は、置き場が今の時点で検証に通るかを返す。破損の検出から公開までの間に別の準備（別プロセスを含む）が
+   * 先に置き換えていた時、その正常な物を退けずに使うために確かめ直す。
+   */
+  function publish(files: PackFile[], dir: string, replace: boolean, valid: () => boolean): void {
     const tmpRoot = join(opt.store.dir, 'tmp')
     let stage: string | undefined
-    let aside: string | undefined
+    const asides: string[] = []
+    /** 置き場を退ける。既に無ければ（別の準備が先に退けた）何もしない。 */
+    const moveAside = (): void => {
+      const aside = mkdtempSync(join(tmpRoot, 'trash-'))
+      asides.push(aside)
+      try { renameSync(dir, join(aside, 'pack')) } catch (e) {
+        if ((e as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw e
+      }
+    }
     try {
       mkdirSync(tmpRoot, { recursive: true })
       stage = mkdtempSync(join(tmpRoot, 'stage-'))
@@ -118,16 +130,21 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       }
       mkdirSync(dirname(dir), { recursive: true })
       if (replace && existsSync(dir)) {
-        aside = mkdtempSync(join(tmpRoot, 'trash-'))
-        renameSync(dir, join(aside, 'pack'))
+        if (valid()) return // 別の準備が先に正常な物へ置き換えた。退けずにそれを使う
+        moveAside()
       }
       try { renameSync(stage, dir) } catch (e) {
         if (!existsSync(dir)) throw e // 既に在るなら、同じキーを別の準備が先に公開した
+        if (replace && !valid()) {
+          // 置き場に在る物が検証に通らない。もう 1 回だけ退けて公開をやり直す
+          moveAside()
+          renameSync(stage, dir)
+        }
       }
     } catch (e) {
       throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
     } finally {
-      for (const d of [stage, aside]) {
+      for (const d of [stage, ...asides]) {
         if (d === undefined) continue
         try { rmSync(d, { recursive: true, force: true }) } catch { /* 残った物は次の準備の掃除で消す */ }
       }
@@ -147,9 +164,10 @@ export function createKuroco(options: KurocoOptions): Kuroco {
     const want = { version: a.version, target: a.target, pluginIds: entry.pluginIds }
     let pack: ValidatedPack | undefined
     let corrupt = false
+    const readStored = (): ValidatedPack => validatePack((rel) => { try { return readFileSync(join(dir, rel)) } catch { return undefined } }, want)
     if (existsSync(dir)) {
       try {
-        pack = validatePack((rel) => { try { return readFileSync(join(dir, rel)) } catch { return undefined } }, want)
+        pack = readStored()
       } catch (e) {
         // 破損した保存物は使わない。取り直して検証に通った時だけ、退けて置き換える
         corrupt = true
@@ -167,7 +185,7 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       const map = new Map(files.map((f) => [f.path, f.data]))
       pack = validatePack((rel) => map.get(rel), want)
       if (signal.aborted) throw aborted()
-      publish(files, dir, corrupt)
+      publish(files, dir, corrupt, () => { try { readStored(); return true } catch { return false } })
       log('info', `prepared ${a.version} @ ${tkey}`)
     }
     const info: PreparedInfo = {
@@ -238,6 +256,9 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       j.waiters++
       const p = await new Promise<Prepared>((resolve, reject) => {
         const onAbort = (): void => {
+          // 中断した呼び出しの digest は照合の対象から外す（残すと、残りの全員が不一致でもアーカイブを取得してしまう）
+          const i = j.wants.indexOf(a.expectedDigest)
+          if (i !== -1) j.wants.splice(i, 1)
           if (--j.waiters === 0) { j.ac.abort(); if (inflight.get(key) === j) inflight.delete(key) }
           reject(aborted())
         }

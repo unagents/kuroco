@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
@@ -501,6 +501,7 @@ interface Hooks {
   failImport?: boolean
   atProbe?: () => Promise<void>
   atStart?: () => Promise<void>
+  atPending?: () => Promise<void>
   approvalResult?: string
 }
 const H = ((globalThis as { __kurocoHooks?: Hooks }).__kurocoHooks ??= {})
@@ -545,6 +546,13 @@ export default {
           if (scenario === 'ok') { yield ev({ type: 'terminal', status: 'completed' }); return }
           if (scenario === 'foreign-approval') {
             yield ev({ type: 'output', text: await ask(req.input.other) })
+            yield ev({ type: 'terminal', status: 'completed' })
+            return
+          }
+          if (scenario === 'terminal-with-pending-approval' || scenario === 'throw-with-pending-approval') {
+            void ask(req.requestId).then((r) => { G.approvalResult = r })
+            if (G.atPending) await G.atPending()
+            if (scenario === 'throw-with-pending-approval') throw new Error('synthetic failure with a pending approval')
             yield ev({ type: 'terminal', status: 'completed' })
             return
           }
@@ -834,6 +842,9 @@ const badPax: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
   ['pax path that duplicates an entry', (_v, en) => [...en, paxX([paxRec('path', (en[0] as TarEntry).path)]), extraFile], 'tar_duplicate'],
   ['pax linkpath', (_v, en) => [...en, paxX([paxRec('linkpath', 'index.json')]), extraFile], 'tar_entry_type'],
   ['global pax header with path', (_v, en) => [{ path: 'PaxHeaders/g', type: 'g', data: paxRec('path', 'x') }, ...en], 'tar_pax'],
+  ['global pax header with linkpath', (_v, en) => [{ path: 'PaxHeaders/g', type: 'g', data: paxRec('linkpath', 'index.json') }, ...en], 'tar_pax'],
+  ['global pax header with size', (_v, en) => [{ path: 'PaxHeaders/g', type: 'g', data: paxRec('size', '1') }, ...en], 'tar_pax'],
+  ['pax key that is not UTF-8', (_v, en) => [...en, paxX([Buffer.concat([Buffer.from('7 '), Buffer.from([255, 254, 61, 118, 10])])]), extraFile], 'tar_pax'],
   ['pax record with a wrong length', (_v, en) => [...en, paxX([Buffer.from(`99 path=a${LF}`)]), extraFile], 'tar_pax'],
   ['pax path that is not UTF-8', (_v, en) => [...en, paxX([paxRec('path', Buffer.from([97, 255, 254]))]), extraFile], 'tar_pax'],
   ['pax size that is not a number', (_v, en) => [...en, paxX([paxRec('size', '1x')]), extraFile], 'tar_pax'],
@@ -946,6 +957,249 @@ for (const [name, archive, code] of badGnu) {
     assert.deepEqual(staged(e.dir), [])
   })
 }
+
+// ---- 再 review（kuroco-cap）N-1〜N-4 の追加試験 ----
+/** tar の中で名前が path のヘッダーの size 欄を 0 にして、チェックサムを直す（中身のバイト列は残す）。 */
+function zeroHeaderSize(tar: Buffer, path: string): void {
+  for (let o = 0; o + 512 <= tar.length && (tar[o] ?? 0) !== 0;) {
+    const h = tar.subarray(o, o + 512)
+    const size = parseInt(h.subarray(124, 135).toString('latin1'), 8)
+    if (h.subarray(0, h.indexOf(0)).toString('utf8') === path) {
+      h.write('00000000000', 124, 'latin1')
+      h.fill(32, 148, 156)
+      let sum = 0
+      for (const b of h) sum += b
+      h.write(`${sum.toString(8).padStart(6, '0')}${String.fromCharCode(0)} `, 148, 'latin1')
+      return
+    }
+    o += 512 + Math.ceil(size / 512) * 512
+  }
+  throw new Error(`no tar header named ${path}`)
+}
+
+// N-3: pax の size
+test('pax size is applied: an entry whose header size is 0 takes its size from the x header', async () => {
+  const path = 'plugins/alpha/extra/sized.txt'
+  const body = 'sized by pax'
+  const build = (withPax: boolean): NonNullable<SetupOpt['archive']> => (_v, en) => {
+    const tar = makeTar([...en, ...(withPax ? [paxX([paxRec('size', String(body.length))])] : []), { path, data: body }])
+    zeroHeaderSize(tar, path)
+    return gzipSync(tar)
+  }
+  const e = setup({ archive: build(true) })
+  await prep(e, '2.0.0')
+  assert.equal(readFileSync(join(e.dir, 'packs', '2.0.0', TDIR, e.shas['2.0.0'] as string, path), 'utf8'), body)
+  // pax の size が無ければ、同じアーカイブは受け入れない（受理が pax の size による事の確認）
+  const bare = setup({ archive: build(false) })
+  await rejectsWith(prep(bare, '2.0.0'), 'integrity')
+  assert.deepEqual(published(bare.dir), [])
+})
+
+test('pax headers and pax sizes count toward the extracted size limit', async () => {
+  const base = packEntries('2.0.0', T).reduce((n, x) => n + Buffer.byteLength(x.data ?? ''), 0)
+  const withHeader: NonNullable<SetupOpt['archive']> = (_v, en) => [...en, paxX([paxRec('comment', 'c'.repeat(4096))]), extraFile]
+  const over = setup({ archive: withHeader, limits: { maxExtractedBytes: base + 1024 } })
+  await rejectsWith(prep(over, '2.0.0'), 'integrity', 'extracted_too_large')
+  assert.deepEqual(published(over.dir), [])
+  assert.deepEqual(staged(over.dir), [])
+  const fit = setup({ archive: withHeader, limits: { maxExtractedBytes: base + 8192 } })
+  await prep(fit, '2.0.0')
+  assert.equal(published(fit.dir).length, 1)
+  // 同じ上限で、pax ヘッダーが無ければ通る
+  const plain = setup({ archive: (_v, en) => [...en, extraFile], limits: { maxExtractedBytes: base + 1024 } })
+  await prep(plain, '2.0.0')
+  assert.equal(published(plain.dir).length, 1)
+  // ヘッダーの size は 0 で、pax の size が上限を超える entry
+  const big = 'plugins/alpha/extra/big.txt'
+  const bySize = setup({
+    archive: (_v, en) => {
+      const tar = makeTar([...en, paxX([paxRec('size', '4096')]), { path: big, data: 'b'.repeat(4096) }])
+      zeroHeaderSize(tar, big)
+      return gzipSync(tar)
+    },
+    limits: { maxExtractedBytes: base + 1024 },
+  })
+  await rejectsWith(prep(bySize, '2.0.0'), 'integrity', 'extracted_too_large')
+  assert.deepEqual(published(bySize.dir), [])
+})
+
+test('reject archive: pax size beyond the end of the archive (nothing published)', async () => {
+  const e = setup({ archive: (_v, en) => [...en, paxX([paxRec('size', '999999999')]), extraFile] })
+  await rejectsWith(prep(e, '2.0.0'), 'integrity', 'tar_truncated')
+  assert.deepEqual(published(e.dir), [])
+  assert.deepEqual(staged(e.dir), [])
+})
+
+// N-3: 重複 requestId・別 run の requestId
+test('a start with a duplicate requestId does not touch the running run: its pending approval stays, interrupt and close of the failed handle do nothing, and the id stays taken', async () => {
+  resetHooks()
+  let onAsk = (): void => {}
+  const askedP = new Promise<void>((ok) => { onAsk = ok })
+  const seen = { aborted: false, asked: 0 }
+  const hostDeps: HostDeps = {
+    log: () => {},
+    requestApproval: (_r, s) => new Promise<never>(() => {
+      seen.asked++
+      s?.addEventListener('abort', () => { seen.aborted = true }, { once: true })
+      onAsk()
+    }),
+  }
+  const a = await agentFor(hooked(), '2.0.0', 'synthetic-alpha', hostDeps)
+  const h = await a.start(req({ scenario: 'pending-approval' }))
+  const done = collect(h)
+  await askedP
+  const dup = await a.start(req({ scenario: 'ok' }))
+  expectFailed(await collect(dup), 'unsupported', 'duplicate_request_id')
+  await dup.interrupt()
+  await dup.close()
+  await tick(20)
+  assert.equal(seen.aborted, false)
+  assert.equal(H.approvalResult, undefined)
+  assert.equal(await Promise.race([done.then(() => 'done'), tick(20).then(() => 'pending')]), 'pending')
+  // 失敗した重複の後も、id は実行中の run の物のまま
+  expectFailed(await collect(await a.start(req({ scenario: 'ok' }))), 'unsupported', 'duplicate_request_id')
+  await h.interrupt()
+  const ev = await done
+  await tick()
+  assert.equal(last(ev).status, 'cancelled')
+  assert.equal(seen.aborted, true)
+  assert.equal(seen.asked, 1)
+  resetHooks()
+})
+
+test('approval request with the requestId of a run on another agent is rejected without asking the host; within one agent the check is against the set of running ids', async () => {
+  resetHooks()
+  const asked: string[] = []
+  const hostDeps: HostDeps = { log: () => {}, requestApproval: async (r) => { asked.push(r.requestId); return { approved: true } } }
+  const e = hooked()
+  const p = await prep(e, '2.0.0')
+  const a = e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps })
+  const b = e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps })
+  const hx = await a.start(req({ scenario: 'idle' }, { requestId: 'x' }))
+  const xDone = collect(hx)
+  // 別の agent で実行中の id は通さない
+  const evB = await collect(await b.start(req({ scenario: 'foreign-approval', other: 'x' }, { requestId: 'y' })))
+  assert.deepEqual(texts(evB), ['started', 'contract/approval_request_id'])
+  assert.deepEqual(asked, [])
+  // 同じ agent で実行中の別 run の id は通る（README: id の取り違えは plugin 側の責任）
+  const evA = await collect(await a.start(req({ scenario: 'foreign-approval', other: 'x' }, { requestId: 'z' })))
+  assert.deepEqual(texts(evA), ['started', 'resolved'])
+  assert.deepEqual(asked, ['x'])
+  await hx.interrupt()
+  assert.equal(last(await xDone).status, 'cancelled')
+  resetHooks()
+})
+
+// N-4: 終端時の保留中の承認要求
+const pendingAtEnd: Array<[string, string]> = [['terminal-with-pending-approval', 'completed'], ['throw-with-pending-approval', 'failed']]
+for (const [scenario, status] of pendingAtEnd) {
+  test(`a pending approval request is cancelled when the run ends on its own (${scenario} -> ${status})`, async () => {
+    resetHooks()
+    let onAsk = (): void => {}
+    const askedP = new Promise<void>((ok) => { onAsk = ok })
+    const seen = { aborted: false }
+    const hostDeps: HostDeps = {
+      log: () => {},
+      requestApproval: (_r, s) => new Promise<never>(() => {
+        s?.addEventListener('abort', () => { seen.aborted = true }, { once: true })
+        onAsk()
+      }),
+    }
+    const a = await agentFor(hooked(), '2.0.0', 'synthetic-alpha', hostDeps)
+    H.atPending = () => askedP
+    const ev = await collect(await a.start(req({ scenario })))
+    await tick()
+    assert.deepEqual(texts(ev), ['started'])
+    if (status === 'failed') expectFailed(ev, 'run', 'plugin_threw')
+    else assert.equal(last(ev).status, status)
+    assert.equal(seen.aborted, true)
+    assert.equal(H.approvalResult, 'aborted/aborted')
+    resetHooks()
+  })
+}
+
+// N-1: 破損した置き場の置換の窓
+function corruptStored(e: Env) {
+  const root = join(e.dir, 'packs', '2.0.0', TDIR, e.shas['2.0.0'] as string)
+  const manifest = join(root, 'plugins', 'alpha', 'manifest.json')
+  const good = readFileSync(manifest, 'utf8')
+  writeFileSync(manifest, '{')
+  return { root, manifest, good }
+}
+/** アーカイブの取得の直前（破損の検出の後、公開の前）に atArchive を挟む Kuroco。別の準備の割り込みを模す。 */
+const racing = (e: Env, atArchive: () => void) => createKuroco({
+  store: { dir: e.dir, limits: LIMITS },
+  resolveSourceAccess: (url: string) => {
+    if (url.endsWith(e.archivePath('2.0.0'))) atArchive()
+    return { allowed: true as const, ca: server.ca }
+  },
+  log: () => {},
+})
+
+test('corrupt stored pack: when another preparer has already replaced it with a valid one, that one is kept and used (not moved aside)', async () => {
+  const e = setup()
+  await prep(e, '2.0.0')
+  const c = corruptStored(e)
+  const marker = join(c.root, 'plugins', 'alpha', 'kept-by-the-other-preparer.txt')
+  const k = racing(e, () => { writeFileSync(c.manifest, c.good); writeFileSync(marker, 'x') })
+  const p = await k.preparePlugin({ source: e.source, version: '2.0.0', target: T })
+  assert.equal(server.count(e.archivePath('2.0.0')), 2)
+  assert.equal(existsSync(marker), true)
+  assert.equal(readFileSync(c.manifest, 'utf8'), c.good)
+  assert.deepEqual(staged(e.dir), [])
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const ev = await collect(await k.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+test('corrupt stored pack: when another preparer has already moved it away, the fetched pack is published', async () => {
+  const e = setup()
+  await prep(e, '2.0.0')
+  const c = corruptStored(e)
+  const k = racing(e, () => { rmSync(c.root, { recursive: true, force: true }) })
+  const p = await k.preparePlugin({ source: e.source, version: '2.0.0', target: T })
+  assert.equal(readFileSync(c.manifest, 'utf8'), c.good)
+  assert.deepEqual(staged(e.dir), [])
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const ev = await collect(await k.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+test('corrupt stored pack: two Kuroco instances that both detect it end with one valid pack and no leftovers', async () => {
+  const e = setup()
+  await prep(e, '2.0.0')
+  const c = corruptStored(e)
+  const k1 = e.make()
+  const k2 = e.make()
+  const [p1, p2] = await Promise.all([
+    k1.preparePlugin({ source: e.source, version: '2.0.0', target: T }), k2.preparePlugin({ source: e.source, version: '2.0.0', target: T }),
+  ])
+  assert.equal(server.count(e.archivePath('2.0.0')), 3)
+  assert.equal(readFileSync(c.manifest, 'utf8'), c.good)
+  assert.deepEqual(staged(e.dir), [])
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  for (const [k, p] of [[k1, p1], [k2, p2]] as const) {
+    const ev = await collect(await k.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+    assert.equal(last(ev).status, 'completed')
+  }
+})
+
+// N-2: 中断した待機者の digest
+test('the expectedDigest of an aborted waiter is dropped: when the remaining callers all mismatch, the archive is not fetched', async () => {
+  const e = setup()
+  const ac = new AbortController()
+  const pA = prep(e, '2.0.0', { expectedDigest: e.shas['2.0.0'] as string, signal: ac.signal })
+  const pB = prep(e, '2.0.0', { expectedDigest: 'e'.repeat(64) })
+  ac.abort()
+  const [ra, rb] = await Promise.allSettled([pA, pB])
+  if (ra?.status !== 'rejected' || rb?.status !== 'rejected') throw new Error('both prepares must be rejected')
+  assert.equal((ra.reason as KurocoError).category, 'aborted')
+  const err = rb.reason as KurocoError
+  assert.equal(`${err.category}/${err.code}`, 'integrity/digest_mismatch')
+  assert.equal(server.count(`${e.prefix}/versions.json`), 1)
+  assert.equal(server.count(e.archivePath('2.0.0')), 0)
+  assert.deepEqual(published(e.dir), [])
+})
 
 const failed = await runAll()
 await server.close()
