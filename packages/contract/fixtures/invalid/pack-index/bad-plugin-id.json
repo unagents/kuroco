@@ -1,0 +1,12 @@
+{
+  "description": "pluginId 不正",
+  "expect": [
+    "plugins.A B:plugin_id"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "plugins": {
+      "A B": "a/manifest.json"
+    }
+  }
+}

@@ -1,0 +1,41 @@
+# @kuroco/contract
+
+Kuroco v1 の契約（docs/specification.md §1〜§4）。型・実行時スキーマ・失敗分類・イベント・作者向け I/F・適合性 fixture。依存なし（devDependencies のみ）。
+
+## 構成
+- `src/` 型と実行時検証（`validateManifest` / `validatePackIndex` / `validateVersionList` / `validateEvent` / `resolveSettings` / 形状検査 / `checkEventSequence`）
+- `fixtures/packs/v{1.0.0,2.0.0}` 合成アダプタ2版（素のESM `.mjs`、Node/Bun 共通）。`input.scenario` で正常・終端不足・重複終端・途中例外・開始例外・中断・close を表現
+- `fixtures/invalid/*`, `fixtures/event-sequences/*` 異常系 fixture（`expect` は `path:code`）
+- `fixtures/version-list.json` の sha256 はダミー値（実アーカイブのハッシュではない）
+
+## 試験
+```
+npm install
+npm run typecheck
+npm run test:node
+npm run test:bun   # PATH に bun が必要
+```
+
+## プラグイン作者向けの条件
+仕様 §3（パッケージマネージャ起動・未宣言依存のネット取得はしない、entrypoint はパック内 ESM のみ）と §5（Bun 単体実行ファイルで repo 外パックを同じ I/F で使う）からの帰結。
+- 配布物は自己完結にする。runtime は固定入口を file: URL で動的 import するだけで、依存の解決や取得はしない
+- 依存は入口へ bundle するか、パック内のファイルを相対パスで import する。bare import は `node:` 組み込みだけにする
+- native addon はパック内に置き、相対パスで読む
+- 解決できない import は、runtime が型付きのロード失敗（`load`）として返す。準備時にコードの静的な走査はしない
+- 入口の既定 export は `AgentPlugin`（`create(deps)` → `{ probe, start }`）。`start` が返す run は `events` / `send?` / `interrupt` / `close` を持ち、終端イベントはちょうど 1 回
+- モードの id は自由な文字列。契約は語彙を固定しない。`start` は `mode` の完全一致だけを受け、別モードへ代替しない
+
+## 仕様が名前・値を定めていない箇所（本実装での選択）
+- `inspectSource` の `AvailableVersion.archive` は、版一覧 JSON の `archive` をそのまま返す（相対参照は相対のまま）。取得は従来どおり source・版・対象・`expectedDigest` で行い、この値を入力にしない。userinfo（`user:pass@`）を含む参照は版一覧の検査で不正（fixture: `invalid/version-list/credentials-in-url.json`・`url-empty-credentials.json`）
+スキーマ確定後の変更は、親 Issue #1 へ影響を記録すること。
+- ターゲットの値域: os は `process.platform` の値（aix|android|darwin|freebsd|linux|openbsd|sunos|win32）、cpu は `process.arch` の値（arm|arm64|ia32|loong64|mips|mipsel|ppc64|riscv64|s390x|x64）、libc=glibc|musl、runtime=node|bun（libc・runtime は省略 = 不問）。型と実行時検査の両方で固定
+- capabilities = `{ modes: [{id, send}], resume }`、設定の型 = string|number|boolean
+- 失敗分類: unsupported / fetch / integrity / contract / load / start / run / aborted
+- イベント: output / approval / terminal（`seq` は run 内 0 起点の連番）
+- ルート索引ファイル名・版一覧のフィールド名（`versions[].{version,target,archive,sha256,pluginIds}`）
+- entrypoint は `.js`/`.mjs` のみ（Node が型解釈を誤らないため、fixture は `.mjs`）
+- パスは `[A-Za-z0-9._/-]` のみ許可（%・?・#・空白・制御文字・`:`・`\` を拒否）。basename が拡張子だけのものも拒否
+- settings キーは `[A-Za-z][A-Za-z0-9_]{0,63}`（`__proto__` を拒否）
+- models は 1 件以上で、`default: true` はちょうど 1 件。0 件・既定無し・複数既定は不正 manifest
+- 設定の `values`（任意）は選べる値の一覧で、`type` と同じ型・1 件以上・重複なし。`default` は `values` に含まれる事。`resolveSettings` は `values` 外の値を `enum` で拒否する
+- ホスト公開APIの型（`src/host.ts`）: `PreparedInfo = { source, version, target, sha256, plugins: PluginInfo[] }`、`PluginInfo = { pluginId, version, contractVersion, capabilities, targets, models, settings }`、`listModels` は `ModelInfo[]`（= `{ id, displayName, default? }`）。取得元は `{ versionListUrl }`。型付き設定は `start` の依頼（`StartRequest.settings`）で渡す

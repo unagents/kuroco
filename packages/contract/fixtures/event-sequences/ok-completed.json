@@ -1,0 +1,25 @@
+{
+  "description": "正常: 出力→completed",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 1,
+      "text": "x"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 2,
+      "status": "completed"
+    }
+  ],
+  "expect": []
+}

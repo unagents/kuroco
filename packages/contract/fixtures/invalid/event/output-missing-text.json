@@ -1,0 +1,11 @@
+{
+  "description": "text 欠落",
+  "expect": [
+    "text:type"
+  ],
+  "input": {
+    "type": "output",
+    "requestId": "r",
+    "seq": 0
+  }
+}

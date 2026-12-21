@@ -1,0 +1,12 @@
+{
+  "description": "seq 負",
+  "expect": [
+    "seq:type"
+  ],
+  "input": {
+    "type": "output",
+    "requestId": "r",
+    "seq": -1,
+    "text": "x"
+  }
+}

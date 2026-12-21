@@ -1,0 +1,21 @@
+{
+  "description": "異常: 終端なし",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 1,
+      "text": "x"
+    }
+  ],
+  "expect": [
+    "missing_terminal"
+  ]
+}

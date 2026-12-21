@@ -1,0 +1,17 @@
+{
+  "name": "kuroco-workspace",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "npm run typecheck -w @kuroco/contract",
+    "build": "npm run build -w @kuroco/contract",
+    "test:node": "npm run test:node -w @kuroco/contract",
+    "test:bun": "npm run test:bun -w @kuroco/contract"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0"
+  }
+}

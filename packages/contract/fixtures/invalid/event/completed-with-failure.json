@@ -1,0 +1,17 @@
+{
+  "description": "completed に failure",
+  "expect": [
+    "failure:unexpected"
+  ],
+  "input": {
+    "type": "terminal",
+    "requestId": "r",
+    "seq": 0,
+    "status": "completed",
+    "failure": {
+      "category": "run",
+      "code": "x",
+      "message": "m"
+    }
+  }
+}

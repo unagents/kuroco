@@ -1,0 +1,12 @@
+{
+  "description": "failed に failure なし",
+  "expect": [
+    "failure:required"
+  ],
+  "input": {
+    "type": "terminal",
+    "requestId": "r",
+    "seq": 0,
+    "status": "failed"
+  }
+}

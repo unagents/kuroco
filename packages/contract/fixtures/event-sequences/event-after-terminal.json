@@ -1,0 +1,27 @@
+{
+  "description": "異常: 終端後の出力",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 1,
+      "status": "completed"
+    },
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 2,
+      "text": "x"
+    }
+  ],
+  "expect": [
+    "event_after_terminal"
+  ]
+}

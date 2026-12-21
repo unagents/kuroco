@@ -1,0 +1,17 @@
+{
+  "description": "失敗分類が不明",
+  "expect": [
+    "failure.category:enum"
+  ],
+  "input": {
+    "type": "terminal",
+    "requestId": "r",
+    "seq": 0,
+    "status": "failed",
+    "failure": {
+      "category": "weird",
+      "code": "x",
+      "message": "m"
+    }
+  }
+}
