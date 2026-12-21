@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url'
 
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
 const FILE = join(ROOT, 'artifacts', 'acceptance-result.json')
+// 各実行（node / bun-standalone）の検査件数の下限。受入の検査項目を増減したらここを合わせる。
+const EXPECTED_MIN_CHECKS = 30
 const lines = []
 const say = (s = '') => lines.push(s)
 const flush = () => {
@@ -49,6 +51,7 @@ for (const label of ['node', 'bun-standalone']) {
   const run = runs.find((x) => x.label === label)
   if (!run) { check(`[${label}] 実行結果がある`, false); continue }
   check(`[${label}] exit 0`, run.exit === 0, `exit ${run.exit}`)
+  check(`[${label}] 検査件数が ${EXPECTED_MIN_CHECKS} 件以上`, Number.isInteger(run.total) && run.total >= EXPECTED_MIN_CHECKS, `total ${run.total}`)
   check(`[${label}] 検査が全件合格`, run.total > 0 && run.passed === run.total, `${run.passed}/${run.total}`)
   check(`[${label}] cwd が repo の外`, outside(run.host?.cwd), run.host?.cwd)
   check(`[${label}] ストアが repo の外`, outside(run.host?.storeDir), run.host?.storeDir)

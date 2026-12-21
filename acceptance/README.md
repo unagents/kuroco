@@ -20,7 +20,7 @@
 
 ## 確認済みの実行環境
 - darwin / arm64、Node 24.16.0、Bun 1.3.13（単体実行ファイル）
-- linux / x64（glibc、GitHub Actions の `ubuntu-24.04`）、Node 24.16.0、Bun 1.3.13（単体実行ファイル）: `.github/workflows/linux-acceptance.yml` が push のたびに typecheck・`test:node`・`test:bun`・`npm run acceptance` を実行し、`acceptance/ci-report.mjs` が結果ファイルの source・環境・合否・repo の外で動いた事を検査する。実行 URL と結果は Issue #9 に記録する
+- linux / x64（glibc、GitHub Actions の `ubuntu-24.04`）、Node 24.16.0、Bun 1.3.13（単体実行ファイル）: `.github/workflows/linux-acceptance.yml` が `feat/v1-linux-acceptance` と `main` への push、および手動実行（`workflow_dispatch`）で typecheck・`test:node`・`test:bun`・`npm run acceptance` を実行し、`acceptance/ci-report.mjs` が結果ファイルの source・環境・合否・repo の外で動いた事を検査する。実行 URL と結果は Issue #9 に記録する
 - Windows、ARM の Linux、musl の Linux では受入を実行していない
 
 ## 合成パックの対象
