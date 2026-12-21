@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { gzipSync } from 'node:zlib'
+import { gunzipSync, gzipSync } from 'node:zlib'
 import {
   KurocoError, checkEventSequence,
   type HostDeps, type LogEntry, type OutputEvent, type PrepareRequest, type RunEvent, type RunHandle, type SettingValue,
@@ -598,11 +598,11 @@ test('import failure without an abort stays a load failure', async () => {
 })
 
 // 項目 2（A-2）
-test('start with a requestId that is already running on the agent is rejected; the id is free again after the run ends', async () => {
+test('start with a requestId that is already running on the agent returns a failed terminal run (no reject) and leaves the running one alone; the id is free again after the run ends', async () => {
   const a = await agentFor(setup())
   const h = await a.start(req({ scenario: 'wait' }))
   const done = collect(h)
-  await rejectsWith(a.start(req({ scenario: 'ok' })), 'unsupported', 'duplicate_request_id')
+  expectFailed(await collect(await a.start(req({ scenario: 'ok' }))), 'unsupported', 'duplicate_request_id')
   await h.close()
   assert.equal(last(await done).status, 'cancelled')
   assert.equal(last(await collect(await a.start(req({ scenario: 'ok' })))).status, 'completed')
@@ -747,8 +747,8 @@ test('archive whose entries start with ./ (and a ./ entry itself) is accepted', 
   assert.equal(last(ev).status, 'completed')
 })
 
-// macOS の bsdtar は拡張属性と mtime のために pax 拡張ヘッダー（type x）を出す。拡張ヘッダーの拒否は保つので、ustar 形式で作る
-test('archive made with tar czf x.tar.gz --format=ustar -C dir . is accepted', async () => {
+// macOS の bsdtar は拡張属性と mtime のために pax 拡張ヘッダー（type x）を出す。ustar 形式の物と、形式を指定しない物の両方を確かめる
+for (const [label, fmt] of [['--format=ustar ', ['--format=ustar']], ['', []]] as Array<[string, string[]]>) test(`archive made with tar czf x.tar.gz ${label}-C dir . is accepted${label === '' ? ' (pax headers on macOS)' : ''}`, async () => {
   const e = setup({
     archive: (_v, en) => {
       const src = mkdtempSync(join(tmpdir(), 'kuroco-tar-src-'))
@@ -758,8 +758,14 @@ test('archive made with tar czf x.tar.gz --format=ustar -C dir . is accepted', a
         writeFileSync(f, x.data ?? '')
       }
       const out = join(mkdtempSync(join(tmpdir(), 'kuroco-tar-out-')), 'x.tar.gz')
-      execFileSync('tar', ['czf', out, '--format=ustar', '-C', src, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' }, stdio: 'ignore' })
-      return readFileSync(out)
+      if (label === '') {
+        // 生のバイト列の拡張属性を付ける（macOS 以外では付かなくてよい）
+        try { execFileSync('xattr', ['-wx', 'com.example.kuroco', 'ff00fe', join(src, 'index.json')], { stdio: 'ignore' }) } catch { /* 付けられない環境 */ }
+      }
+      execFileSync('tar', ['czf', out, ...fmt, '-C', src, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' }, stdio: 'ignore' })
+      const gz = readFileSync(out)
+      if (label === '' && process.platform === 'darwin') assert.ok(tarTypes(gz).includes('x'), 'expected pax headers from bsdtar')
+      return gz
     },
   })
   const p = await prep(e, '2.0.0')
@@ -767,6 +773,80 @@ test('archive made with tar czf x.tar.gz --format=ustar -C dir . is accepted', a
   const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
   assert.equal(last(ev).status, 'completed')
 })
+
+// pax 拡張ヘッダー
+const LF = String.fromCharCode(10)
+/** アーカイブの各ヘッダーの typeflag を並べた文字列。 */
+const tarTypes = (gz: Buffer): string => {
+  const t = gunzipSync(gz)
+  let s = ''
+  for (let o = 0; o + 512 <= t.length && (t[o] ?? 0) !== 0;) {
+    s += String.fromCharCode((t[o + 156] ?? 0) || 48)
+    const size = parseInt(t.subarray(o + 124, o + 135).toString('latin1').trim() || '0', 8)
+    o += 512 + Math.ceil(size / 512) * 512
+  }
+  return s
+}
+const paxRec = (k: string, v: string | Buffer): Buffer => {
+  const body = Buffer.concat([Buffer.from(` ${k}=`), typeof v === 'string' ? Buffer.from(v) : v, Buffer.from(LF)])
+  let len = body.length + String(body.length).length
+  if (String(len).length + body.length !== len) len = body.length + String(len).length
+  return Buffer.concat([Buffer.from(String(len)), body])
+}
+const paxX = (recs: Buffer[]): TarEntry => ({ path: 'PaxHeaders/x', type: 'x', data: Buffer.concat(recs) })
+/** どの entry も、本当のパスを pax の path で渡す形にする（ヘッダーの名前は仮の物）。 */
+const viaPax = (en: TarEntry[]): TarEntry[] => en.flatMap((x, i) => [paxX([paxRec('mtime', '1700000000.5'), paxRec('path', x.path)]), { ...x, path: `placeholder-${i}` }])
+const extraFile: TarEntry = { path: 'ok.txt', data: 'x' }
+
+test('pax headers: the path of an x header is applied (also a long path), other keys and a g header without path are ignored', async () => {
+  resetLoads()
+  const long = `plugins/alpha/extra/${Array.from({ length: 6 }, () => 'd'.repeat(50)).join('/')}/note.txt`
+  const e = setup({
+    archive: (_v, en) => [
+      { path: 'PaxHeaders/g', type: 'g', data: paxRec('comment', 'made for a test') },
+      ...viaPax([...en, { path: long, data: 'long' }]),
+      paxX([paxRec('SCHILY.xattr.com.example.kuroco', Buffer.from([255, 0, 254]))]), { path: 'plugins/alpha/extra/bin.txt', data: 'b' },
+    ],
+  })
+  const p = await prep(e, '2.0.0')
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const stored = (readdirSync(e.dir, { recursive: true }) as string[]).map((x) => x.split(String.fromCharCode(92)).join('/'))
+  assert.ok(stored.some((x) => x.endsWith(long)), 'the long path is stored')
+  assert.ok(!stored.some((x) => x.includes('placeholder-') || x.includes('PaxHeaders')), 'header names are not used')
+  assert.deepEqual(loads(), [])
+  const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+test('pax headers count toward the entry limit', async () => {
+  const n = packEntries('2.0.0', T).length
+  const over = setup({ archive: (_v, en) => viaPax(en), limits: { maxEntries: n } })
+  await rejectsWith(prep(over, '2.0.0'), 'integrity', 'too_many_entries')
+  assert.deepEqual(published(over.dir), [])
+  const fit = setup({ archive: (_v, en) => viaPax(en), limits: { maxEntries: n * 2 } })
+  await prep(fit, '2.0.0')
+  assert.equal(published(fit.dir).length, 1)
+})
+
+const badPax: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
+  ['pax path with ..', (_v, en) => [...en, paxX([paxRec('path', '../evil.mjs')]), extraFile], 'tar_path'],
+  ['pax path that is absolute', (_v, en) => [...en, paxX([paxRec('path', '/abs.mjs')]), extraFile], 'tar_path'],
+  ['pax path that duplicates an entry', (_v, en) => [...en, paxX([paxRec('path', (en[0] as TarEntry).path)]), extraFile], 'tar_duplicate'],
+  ['pax linkpath', (_v, en) => [...en, paxX([paxRec('linkpath', 'index.json')]), extraFile], 'tar_entry_type'],
+  ['global pax header with path', (_v, en) => [{ path: 'PaxHeaders/g', type: 'g', data: paxRec('path', 'x') }, ...en], 'tar_pax'],
+  ['pax record with a wrong length', (_v, en) => [...en, paxX([Buffer.from(`99 path=a${LF}`)]), extraFile], 'tar_pax'],
+  ['pax path that is not UTF-8', (_v, en) => [...en, paxX([paxRec('path', Buffer.from([97, 255, 254]))]), extraFile], 'tar_pax'],
+  ['pax size that is not a number', (_v, en) => [...en, paxX([paxRec('size', '1x')]), extraFile], 'tar_pax'],
+  ['pax header not followed by an entry', (_v, en) => [...en, paxX([paxRec('mtime', '1')])], 'tar_pax'],
+]
+for (const [name, archive, code] of badPax) {
+  test(`reject archive: ${name} (nothing published)`, async () => {
+    const e = setup({ archive })
+    await rejectsWith(prep(e, '2.0.0'), 'integrity', code)
+    assert.deepEqual(published(e.dir), [])
+    assert.deepEqual(staged(e.dir), [])
+  })
+}
 
 const badDotSlash: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
   ['traversal behind ./', (_v, en) => [...dotSlash(en), { path: './../evil.mjs', data: 'x' }], 'tar_path'],

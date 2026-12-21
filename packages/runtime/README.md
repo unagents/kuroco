@@ -31,8 +31,8 @@ npm run test:bun
 - `expectedDigest` が版一覧のダイジェストと違えば、取得せずに整合性失敗にする
 - `preparePlugin`・`listModels`・`createAgent` は `target` をホストが指定した値のまま使い、実行中のプロセスとは照合しない（他対象の成果物も準備・照会できる）
 - `agent.start` は準備済みの `target` を実行中のプロセスと照合する。os・cpu は一致、libc・runtime は対象が指定した時だけ一致を求め、合わなければコードを読まずに `unsupported/target_mismatch` の終端を返す。実行中のプロセスの対象は `detectHostTarget()` で得られる（libc は linux だけで調べ、判定できなければ libc を要求する対象は未対応）
-- tar は通常ファイルとディレクトリだけ受け付ける（リンク・pax／GNU 拡張ヘッダーは拒否）。大文字小文字だけが違うパスも重複として拒否。権限ビットは使わない。パス先頭の `./` と `./` 自体の entry は正規化して受け入れる（`..`・絶対パス・リンク・重複の拒否は変わらない）。macOS の bsdtar は `tar czf x.tar.gz -C dir .` で pax 拡張ヘッダーを出し（`COPYFILE_DISABLE=1` でも消えない）、そのままでは拒否されるので `--format=ustar` を付けて作る
-- `agent.start` の開始失敗（未対応・契約不一致・ロード失敗・起動失敗）は reject せず、`failed` の終端1件を持つハンドルで返す。reject するのは `requestId` が不正な時と、同じ agent で実行中の `requestId` と重なる時（`unsupported/duplicate_request_id`）だけ。run が終われば同じ id をまた使える
+- tar は通常ファイルとディレクトリだけ受け付ける（リンク・GNU 拡張ヘッダーは拒否）。大文字小文字だけが違うパスも重複として拒否。権限ビットは使わない。パス先頭の `./` と `./` 自体の entry は正規化して受け入れる（`..`・絶対パス・リンク・重複の拒否は変わらない）。pax 拡張ヘッダーは受け入れる（macOS の bsdtar の既定や、長いパスで出る）: file ごとの `x` ヘッダーの `path`・`linkpath`・`size` を適用し、適用後の値に同じ検査をかける（`linkpath` が付いた entry はリンクとして拒否）。ほかの key（拡張属性・mtime など）は無視する。全体の `g` ヘッダーは `path`・`linkpath`・`size` を含む時だけ拒否する。長さが合わないレコード、UTF-8 でない key、UTF-8 でない `path`・`linkpath`・`size` の値は `integrity/tar_pax` で拒否する（無視する key の値は検査しない。bsdtar は拡張属性を生のバイト列で書く）。pax ヘッダーも件数・展開サイズの制限に数える
+- `agent.start` の開始失敗（未対応・契約不一致・ロード失敗・起動失敗）は reject せず、`failed` の終端1件を持つハンドルで返す。reject するのは `requestId` が不正な時だけ。同じ agent で実行中の `requestId` と重なる `start` も reject せず、`failed`（`unsupported/duplicate_request_id`）の終端1件を持つハンドルで返し、実行中の run には触れない。run が終われば同じ id をまた使える
 - `probe` は `start` のたびに呼ぶ。`available: false` は `unsupported/unavailable`
 - プラグインの `seq` は 0 起点の連番である事を検査し、ずれは契約不一致にする
 - 開始の途中（import・probe・プラグインの `start`）で `signal` が中断された時は、起動失敗ではなく `cancelled` の終端にする
