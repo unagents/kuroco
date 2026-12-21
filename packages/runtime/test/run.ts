@@ -140,7 +140,7 @@ test('inspectSource returns version metadata only; fetches no archive, runs no c
   const e = setup()
   const av = await e.kuroco.inspectSource(e.source)
   assert.deepEqual(av.map((x) => x.version), ['1.0.0', '2.0.0'])
-  assert.deepEqual(av[1], { version: '2.0.0', target: T, sha256: e.shas['2.0.0'], pluginIds: ['synthetic-alpha', 'synthetic-beta'] })
+  assert.deepEqual(av[1], { version: '2.0.0', target: T, sha256: e.shas['2.0.0'], archive: '2.0.0.tar.gz', pluginIds: ['synthetic-alpha', 'synthetic-beta'] })
   assert.equal(server.count(e.archivePath('1.0.0')) + server.count(e.archivePath('2.0.0')), 0)
   assert.deepEqual(readdirSync(e.dir), [])
   assert.deepEqual(loads(), [])

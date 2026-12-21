@@ -181,7 +181,7 @@ export function createKuroco(options: KurocoOptions): Kuroco {
   const kuroco: Kuroco = {
     async inspectSource(source: PluginSource, signal?: AbortSignal): Promise<AvailableVersion[]> {
       const list = await fetchList(sourceUrl(source), signal)
-      return list.versions.map((e) => ({ version: e.version, target: { ...e.target }, sha256: e.sha256, pluginIds: [...e.pluginIds] }))
+      return list.versions.map((e) => ({ version: e.version, target: { ...e.target }, sha256: e.sha256, archive: e.archive, pluginIds: [...e.pluginIds] }))
     },
 
     async preparePlugin(req: PrepareRequest): Promise<PreparedPlugin> {
