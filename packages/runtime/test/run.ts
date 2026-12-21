@@ -862,6 +862,91 @@ for (const [name, archive, code] of badDotSlash) {
   })
 }
 
+// GNU の長い名前（'L'）
+const gnuL = (name: string | Buffer): TarEntry => ({ path: '././@LongLink', type: 'L', data: Buffer.concat([typeof name === 'string' ? Buffer.from(name) : name, Buffer.alloc(1)]) })
+/** どの entry も、本当のパスを GNU の 'L' で渡す形にする（ヘッダーの名前は仮の物）。 */
+const viaGnu = (en: TarEntry[]): TarEntry[] => en.flatMap((x, i) => [gnuL(x.path), { ...x, path: `placeholder-${i}` }])
+
+test('GNU long name (L): the name is applied to the next entry (also a long path); a pax path wins over L', async () => {
+  resetLoads()
+  const long = `plugins/alpha/extra/${Array.from({ length: 6 }, () => 'd'.repeat(50)).join('/')}/note.txt`
+  const e = setup({
+    archive: (_v, en) => [
+      ...viaGnu([...en, { path: long, data: 'long' }]),
+      gnuL('plugins/alpha/extra/from-gnu.txt'), paxX([paxRec('path', 'plugins/alpha/extra/from-pax.txt')]), { path: 'placeholder-z', data: 'p' },
+    ],
+  })
+  const p = await prep(e, '2.0.0')
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const stored = (readdirSync(e.dir, { recursive: true }) as string[]).map((x) => x.split(String.fromCharCode(92)).join('/'))
+  assert.ok(stored.some((x) => x.endsWith(long)), 'the long path is stored')
+  assert.ok(stored.some((x) => x.endsWith('extra/from-pax.txt')), 'the pax path is used')
+  assert.ok(!stored.some((x) => x.includes('from-gnu') || x.includes('placeholder-') || x.includes('LongLink')), 'header names and the overridden L name are not used')
+  assert.deepEqual(loads(), [])
+  const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+test('GNU long name headers count toward the entry limit', async () => {
+  const n = packEntries('2.0.0', T).length
+  const over = setup({ archive: (_v, en) => viaGnu(en), limits: { maxEntries: n } })
+  await rejectsWith(prep(over, '2.0.0'), 'integrity', 'too_many_entries')
+  assert.deepEqual(published(over.dir), [])
+  const fit = setup({ archive: (_v, en) => viaGnu(en), limits: { maxEntries: n * 2 } })
+  await prep(fit, '2.0.0')
+  assert.equal(published(fit.dir).length, 1)
+})
+
+const gnuTarBin = ['tar', 'gtar'].find((b) => {
+  try { return execFileSync(b, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).includes('GNU tar') } catch { return false }
+})
+test(`archive made with GNU tar in its default (gnu) format with a path over 100 characters is accepted${gnuTarBin === undefined ? ' (SKIPPED: no GNU tar on this machine)' : ''}`, async () => {
+  if (gnuTarBin === undefined) return
+  const long = `plugins/alpha/extra/${Array.from({ length: 3 }, () => 'd'.repeat(60)).join('/')}/note.txt`
+  const e = setup({
+    archive: (_v, en) => {
+      const src = mkdtempSync(join(tmpdir(), 'kuroco-gnutar-src-'))
+      for (const x of [...en, { path: long, data: 'long' } as TarEntry]) {
+        const f = join(src, x.path)
+        mkdirSync(dirname(f), { recursive: true })
+        writeFileSync(f, x.data ?? '')
+      }
+      const out = join(mkdtempSync(join(tmpdir(), 'kuroco-gnutar-out-')), 'x.tar.gz')
+      execFileSync(gnuTarBin, ['--format=gnu', '-czf', out, '-C', src, '.'], { stdio: 'ignore' })
+      const gz = readFileSync(out)
+      assert.ok(tarTypes(gz).includes('L'), 'expected GNU long name headers')
+      return gz
+    },
+  })
+  const p = await prep(e, '2.0.0')
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const stored = (readdirSync(e.dir, { recursive: true }) as string[]).map((x) => x.split(String.fromCharCode(92)).join('/'))
+  assert.ok(stored.some((x) => x.endsWith(long)), 'the long path is stored')
+  const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+const badGnu: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
+  ['GNU long name with ..', (_v, en) => [...en, gnuL('../evil.mjs'), extraFile], 'tar_path'],
+  ['GNU long name that is absolute', (_v, en) => [...en, gnuL('/abs.mjs'), extraFile], 'tar_path'],
+  ['GNU long name that duplicates an entry', (_v, en) => [...en, gnuL((en[0] as TarEntry).path), extraFile], 'tar_duplicate'],
+  ['GNU long name not followed by an entry', (_v, en) => [...en, gnuL('a.txt')], 'tar_longname'],
+  ['two GNU long name headers in a row', (_v, en) => [...en, gnuL('a.txt'), gnuL('b.txt'), extraFile], 'tar_longname'],
+  ['GNU long name header without data', (_v, en) => [...en, { path: '././@LongLink', type: 'L' }, extraFile], 'tar_longname'],
+  ['GNU long name that is empty', (_v, en) => [...en, gnuL(''), extraFile], 'tar_longname'],
+  ['GNU long name with bytes after the NUL', (_v, en) => [...en, gnuL(Buffer.concat([Buffer.from('a.txt'), Buffer.from([0, 98])])), extraFile], 'tar_longname'],
+  ['GNU long name that is not UTF-8', (_v, en) => [...en, gnuL(Buffer.from([97, 255, 254])), extraFile], 'tar_longname'],
+  ['GNU long link name (K)', (_v, en) => [...en, { ...gnuL('index.json'), type: 'K' }, extraFile], 'tar_entry_type'],
+]
+for (const [name, archive, code] of badGnu) {
+  test(`reject archive: ${name} (nothing published)`, async () => {
+    const e = setup({ archive })
+    await rejectsWith(prep(e, '2.0.0'), 'integrity', code)
+    assert.deepEqual(published(e.dir), [])
+    assert.deepEqual(staged(e.dir), [])
+  })
+}
+
 const failed = await runAll()
 await server.close()
 process.exit(failed === 0 ? 0 : 1)

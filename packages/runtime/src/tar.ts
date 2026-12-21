@@ -83,6 +83,9 @@ function paxSize(v: string | undefined): number | undefined {
  * pax 拡張ヘッダーは受け入れる: file ごとの 'x' の path・linkpath・size を適用し、適用後の値に
  * 同じ検査をかける（linkpath が付いた entry はリンクとして拒否）。'g'（全体）は path・linkpath・size を
  * 含む時だけ拒否する。pax ヘッダーも件数・サイズの制限に数える。
+ * GNU の長い名前（'L'）も受け入れる: 中身（NUL 終端）を次の entry の名前にして同じ検査をかける。
+ * pax の path と重なった時は pax を優先する。'L' も件数・サイズの制限に数える。
+ * 長いリンク名（'K'）など、ほかの GNU 拡張ヘッダーは拒否する。
  * 権限ビットは使わない。スクリプトは実行しない。
  */
 export function parseTar(tar: Buffer, limits: TarLimits): PackFile[] {
@@ -94,6 +97,7 @@ export function parseTar(tar: Buffer, limits: TarLimits): PackFile[] {
   let off = 0
   let ended = false
   let pax: Map<string, string> | undefined
+  let longName: string | undefined
 
   const register = (path: string, kind: 'file' | 'dir'): void => {
     const err = checkPackRelativePath(path, [''])
@@ -139,12 +143,31 @@ export function parseTar(tar: Buffer, limits: TarLimits): PackFile[] {
       }
       continue
     }
+    if (type === 76) { // 'L': GNU の長い名前。中身を次の entry の名前にする
+      if (longName !== undefined) throw bad('tar_longname', 'GNU long name header is not followed by an entry')
+      if (headerSize === 0) throw bad('tar_longname', 'GNU long name header is empty')
+      if (off + headerSize > tar.length) throw bad('tar_truncated', 'entry data is truncated')
+      total += headerSize
+      if (total > limits.maxExtractedBytes) throw bad('extracted_too_large', 'extracted size exceeds limit')
+      const raw = tar.subarray(off, off + headerSize)
+      const z = raw.indexOf(0)
+      const nameBytes = z === -1 ? raw : raw.subarray(0, z)
+      // NUL 終端の後ろは NUL だけを許す
+      if (nameBytes.length === 0 || (z !== -1 && !isZero(raw.subarray(z)))) throw bad('tar_longname', 'invalid GNU long name')
+      try { longName = utf8.decode(nameBytes) } catch { throw bad('tar_longname', 'GNU long name is not valid UTF-8') }
+      off += Math.ceil(headerSize / 512) * 512
+      continue
+    }
     const ext = pax
     pax = undefined
+    const gnuName = longName
+    longName = undefined
     if (ext?.has('linkpath')) throw bad('tar_entry_type', 'only regular files and directories are allowed (links are rejected)')
     const name = cstr(h.subarray(0, 100))
-    const prefix = h.subarray(257, 262).toString('latin1') === 'ustar' ? cstr(h.subarray(345, 500)) : ''
-    const joined = ext?.get('path') ?? (prefix !== '' ? `${prefix}/${name}` : name)
+    // prefix を持つのは POSIX ustar（magic が `ustar\0`）だけ。GNU 形式（`ustar  \0`）のその位置は別の欄
+    const prefix = h.subarray(257, 263).toString('latin1') === 'ustar\0' ? cstr(h.subarray(345, 500)) : ''
+    // 優先は pax の path、次に GNU の長い名前、最後にヘッダーの名前
+    const joined = ext?.get('path') ?? gnuName ?? (prefix !== '' ? `${prefix}/${name}` : name)
     // `tar -C dir .` の形（先頭の `./` と、ルートを指す `./` の entry）は正規化して受け入れる
     const full = joined.startsWith('./') ? joined.slice(2) : joined
     const size = paxSize(ext?.get('size')) ?? headerSize
@@ -161,10 +184,11 @@ export function parseTar(tar: Buffer, limits: TarLimits): PackFile[] {
       files.push({ path: full, data: tar.subarray(off, off + size) })
       off += Math.ceil(size / 512) * 512
     } else {
-      throw bad('tar_entry_type', 'only regular files and directories are allowed (links and GNU extended headers are rejected)')
+      throw bad('tar_entry_type', 'only regular files and directories are allowed (links and GNU extended headers other than a long name are rejected)')
     }
   }
   if (!ended) throw bad('tar_truncated', 'missing end-of-archive marker')
   if (pax !== undefined) throw bad('tar_pax', 'pax header is not followed by an entry')
+  if (longName !== undefined) throw bad('tar_longname', 'GNU long name header is not followed by an entry')
   return files
 }
