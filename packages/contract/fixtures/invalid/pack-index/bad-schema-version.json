@@ -1,0 +1,12 @@
+{
+  "description": "schemaVersion 違い",
+  "expect": [
+    "schemaVersion:schema_version"
+  ],
+  "input": {
+    "schemaVersion": 0,
+    "plugins": {
+      "a": "a/manifest.json"
+    }
+  }
+}

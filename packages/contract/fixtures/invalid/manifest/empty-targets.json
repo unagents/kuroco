@@ -1,0 +1,52 @@
+{
+  "description": "targets が空",
+  "expect": [
+    "targets:empty"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "pluginId": "synthetic-alpha",
+    "version": "2.0.0",
+    "contractVersion": 1,
+    "entrypoint": "plugins/alpha/index.mjs",
+    "capabilities": {
+      "modes": [
+        {
+          "id": "chat",
+          "send": true
+        },
+        {
+          "id": "batch",
+          "send": false
+        }
+      ],
+      "resume": true
+    },
+    "targets": [],
+    "models": [
+      {
+        "id": "syn-small",
+        "displayName": "Synthetic Small",
+        "default": true
+      },
+      {
+        "id": "syn-large",
+        "displayName": "Synthetic Large"
+      }
+    ],
+    "settings": {
+      "simulateUnavailable": {
+        "type": "boolean",
+        "default": false
+      },
+      "greeting": {
+        "type": "string",
+        "default": "hello"
+      },
+      "retries": {
+        "type": "number",
+        "required": false
+      }
+    }
+  }
+}

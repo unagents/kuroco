@@ -1,0 +1,11 @@
+{
+  "description": "type 不明",
+  "expect": [
+    "type:enum"
+  ],
+  "input": {
+    "type": "bogus",
+    "requestId": "r",
+    "seq": 0
+  }
+}

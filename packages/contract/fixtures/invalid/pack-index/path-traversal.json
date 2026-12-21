@@ -1,0 +1,12 @@
+{
+  "description": "manifest パスが ..",
+  "expect": [
+    "plugins.synthetic-alpha:path"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "plugins": {
+      "synthetic-alpha": "../x/manifest.json"
+    }
+  }
+}

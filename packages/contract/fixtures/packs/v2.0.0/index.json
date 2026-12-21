@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "plugins": {
+    "synthetic-alpha": "plugins/alpha/manifest.json",
+    "synthetic-beta": "plugins/beta/manifest.json"
+  }
+}

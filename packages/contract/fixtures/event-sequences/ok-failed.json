@@ -1,0 +1,24 @@
+{
+  "description": "正常: 失敗終端",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 1,
+      "status": "failed",
+      "failure": {
+        "category": "run",
+        "code": "synthetic",
+        "message": "m"
+      }
+    }
+  ],
+  "expect": []
+}

@@ -1,0 +1,27 @@
+{
+  "description": "異常: 終端が2回",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 1,
+      "status": "completed"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 2,
+      "status": "completed"
+    }
+  ],
+  "expect": [
+    "duplicate_terminal"
+  ]
+}

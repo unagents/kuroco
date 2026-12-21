@@ -1,0 +1,7 @@
+{
+  "description": "manifest が配列",
+  "expect": [
+    ":type"
+  ],
+  "input": []
+}

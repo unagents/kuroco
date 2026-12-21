@@ -1,0 +1,8 @@
+{
+  "description": "異常: 空列",
+  "requestId": "r1",
+  "events": [],
+  "expect": [
+    "missing_terminal"
+  ]
+}

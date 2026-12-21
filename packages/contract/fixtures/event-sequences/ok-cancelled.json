@@ -1,0 +1,19 @@
+{
+  "description": "正常: cancelled 終端",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 1,
+      "status": "cancelled"
+    }
+  ],
+  "expect": []
+}

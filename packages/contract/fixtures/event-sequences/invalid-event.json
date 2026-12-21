@@ -1,0 +1,27 @@
+{
+  "description": "異常: 不正イベント（seq は進めず、後続に欠番として現れる）",
+  "requestId": "r1",
+  "events": [
+    {
+      "type": "output",
+      "requestId": "r1",
+      "seq": 0,
+      "text": "x"
+    },
+    {
+      "type": "bogus",
+      "requestId": "r1",
+      "seq": 1
+    },
+    {
+      "type": "terminal",
+      "requestId": "r1",
+      "seq": 2,
+      "status": "completed"
+    }
+  ],
+  "expect": [
+    "invalid_event",
+    "seq_gap"
+  ]
+}

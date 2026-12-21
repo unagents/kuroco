@@ -1,0 +1,51 @@
+{
+  "description": "同一版・同一ターゲットの重複",
+  "expect": [
+    "versions[2]:duplicate"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "versions": [
+      {
+        "version": "1.0.0",
+        "target": {
+          "os": "linux",
+          "cpu": "x64",
+          "runtime": "node"
+        },
+        "archive": "https://dist.example.invalid/synthetic/1.0.0.tar.gz",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "pluginIds": [
+          "synthetic-alpha"
+        ]
+      },
+      {
+        "version": "2.0.0",
+        "target": {
+          "os": "linux",
+          "cpu": "x64",
+          "runtime": "node"
+        },
+        "archive": "2.0.0.tar.gz",
+        "sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+        "pluginIds": [
+          "synthetic-alpha",
+          "synthetic-beta"
+        ]
+      },
+      {
+        "version": "1.0.0",
+        "target": {
+          "os": "linux",
+          "cpu": "x64",
+          "runtime": "node"
+        },
+        "archive": "https://dist.example.invalid/synthetic/1.0.0.tar.gz",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "pluginIds": [
+          "synthetic-alpha"
+        ]
+      }
+    ]
+  }
+}

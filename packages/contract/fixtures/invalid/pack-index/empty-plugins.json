@@ -1,0 +1,10 @@
+{
+  "description": "plugins が空",
+  "expect": [
+    "plugins:empty"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "plugins": {}
+  }
+}

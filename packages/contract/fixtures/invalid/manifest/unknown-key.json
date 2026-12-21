@@ -1,0 +1,64 @@
+{
+  "description": "未知フィールド",
+  "expect": [
+    "extra:unknown_key"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "pluginId": "synthetic-alpha",
+    "version": "2.0.0",
+    "contractVersion": 1,
+    "entrypoint": "plugins/alpha/index.mjs",
+    "capabilities": {
+      "modes": [
+        {
+          "id": "chat",
+          "send": true
+        },
+        {
+          "id": "batch",
+          "send": false
+        }
+      ],
+      "resume": true
+    },
+    "targets": [
+      {
+        "os": "linux",
+        "cpu": "x64",
+        "runtime": "node"
+      },
+      {
+        "os": "linux",
+        "cpu": "x64",
+        "runtime": "bun"
+      }
+    ],
+    "models": [
+      {
+        "id": "syn-small",
+        "displayName": "Synthetic Small",
+        "default": true
+      },
+      {
+        "id": "syn-large",
+        "displayName": "Synthetic Large"
+      }
+    ],
+    "settings": {
+      "simulateUnavailable": {
+        "type": "boolean",
+        "default": false
+      },
+      "greeting": {
+        "type": "string",
+        "default": "hello"
+      },
+      "retries": {
+        "type": "number",
+        "required": false
+      }
+    },
+    "extra": 1
+  }
+}
