@@ -5,10 +5,10 @@
   "type": "module",
   "workspaces": ["packages/*"],
   "scripts": {
-    "typecheck": "npm run typecheck -w @kuroco/contract",
-    "build": "npm run build -w @kuroco/contract",
-    "test:node": "npm run test:node -w @kuroco/contract",
-    "test:bun": "npm run test:bun -w @kuroco/contract"
+    "typecheck": "npm run build -w @kuroco/contract && npm run typecheck -w @kuroco/runtime",
+    "build": "npm run build -w @kuroco/contract && npm run build -w @kuroco/runtime",
+    "test:node": "npm run test:node -w @kuroco/contract && npm run test:node -w @kuroco/runtime",
+    "test:bun": "npm run test:bun -w @kuroco/contract && npm run test:bun -w @kuroco/runtime"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

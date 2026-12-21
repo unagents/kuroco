@@ -19,6 +19,7 @@ npm run test:bun   # PATH に bun が必要
 ## プラグイン作者向けの条件
 仕様 §3（パッケージマネージャ起動・未宣言依存のネット取得はしない、entrypoint はパック内 ESM のみ）と §5（Bun 単体実行ファイルで repo 外パックを同じ I/F で使う）からの帰結。
 - 配布物は自己完結にする。runtime は固定入口を file: URL で動的 import するだけで、依存の解決や取得はしない
+- 配布アーカイブは、パックのルート（`index.json` を置いた dir）の中身を tar.gz にした物にする（例: `tar czf pack.tar.gz -C <パックのルート> .`）。`npm pack` の tgz は中身に `package/` 接頭辞が付き、ルートに `index.json` が無いので、そのままでは配布物にならない
 - 依存は入口へ bundle するか、パック内のファイルを相対パスで import する。bare import は `node:` 組み込みだけにする
 - native addon はパック内に置き、相対パスで読む
 - 解決できない import は、runtime が型付きのロード失敗（`load`）として返す。準備時にコードの静的な走査はしない
