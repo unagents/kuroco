@@ -27,7 +27,7 @@ npm run test:bun
 ## 仕様が名前・値を定めていない箇所（本実装での選択）
 - `store = { dir, limits }`。`limits` は `maxVersionListBytes` / `maxArchiveBytes` / `maxExtractedBytes` / `maxEntries` の4つで、すべて必須
 - `resolveSourceAccess(url)` は `{ allowed, headers?, ca? }` を返す。版一覧・アーカイブ・リダイレクト先の URL ごとに呼び、ヘッダーはその URL にだけ付ける。リダイレクトは5回まで
-- ストアの配置は `<dir>/packs/<版>/<os+cpu+libc+runtime>/<sha256>/`、作業用は `<dir>/tmp/`。既に在る置き場は再取得せず、索引と manifest を検証し直して使う。検証に失敗した置き場（破損）は退けて取得し直し、置き換える。crash で残った古い `tmp/stage-*`・`tmp/trash-*` は準備時に消す
+- ストアの配置は `<dir>/packs/<版>/<os+cpu+libc+runtime>/<sha256>/`、作業用は `<dir>/tmp/`。既に在る置き場は再取得せず、索引と manifest を検証し直して使う。検証に失敗した置き場（破損）は退けて取得し直し、置き換える。置き換える直前に置き場を検証し直し、別の準備（別プロセスを含む）が先に正常な物へ置き換えていたら、退けずにそれを使う。crash で残った古い `tmp/stage-*`・`tmp/trash-*` は準備時に消す
 - `expectedDigest` が版一覧のダイジェストと違えば、取得せずに整合性失敗にする
 - `preparePlugin`・`listModels`・`createAgent` は `target` をホストが指定した値のまま使い、実行中のプロセスとは照合しない（他対象の成果物も準備・照会できる）
 - `agent.start` は準備済みの `target` を実行中のプロセスと照合する。os・cpu は一致、libc・runtime は対象が指定した時だけ一致を求め、合わなければコードを読まずに `unsupported/target_mismatch` の終端を返す。実行中のプロセスの対象は `detectHostTarget()` で得られる（libc は linux だけで調べ、判定できなければ libc を要求する対象は未対応）
@@ -53,3 +53,5 @@ npm run test:bun
 - 準備の対象は完全一致（§2）。`preparePlugin` の `target` は `inspectSource` が返した行の `target` をそのまま渡す物で、`start` 側の対象の照合（省略した項目は不問）とは役目が違う
 - 版一覧 URL のクエリは `info` に載る。資格情報は URL に入れず、`resolveSourceAccess` のヘッダーで渡す
 - 取得のタイムアウトは持たない。止めるのは呼び出し側の `signal`
+- 中断は強制停止ではない（§4）。`signal` の中断や interrupt を無視するプラグイン（import・`probe`・`start` が返らない物）では、`agent.start` は待ち続ける。runtime はプラグインの処理を打ち切らない
+- 承認要求の `requestId` の検証は「同じ agent で実行中の `requestId` の集合」に対して行う。`create(deps)` の依存は agent 単位で、run ごとには分かれない。同じ agent の別 run の id を渡す取り違えは runtime では防がず、プラグイン側の責任（§4「DI はサンドボックスではない」）。別の agent の id、実行中でない id は断る
