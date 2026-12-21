@@ -14,7 +14,8 @@ const NL = String.fromCharCode(10)
 /** import された事を記録する行。準備・照会でコードが走らない事と、版別ロードの確認に使う。 */
 const MARK = `${NL};(globalThis.__kurocoLoads ??= []).push(ADAPTER_ID + '@' + ADAPTER_VERSION)${NL}`
 
-export interface TarEntry { path: string; data?: Buffer | string; type?: string; linkname?: string }
+/** prefix: ヘッダーの 345 バイト目からの欄に書く文字列。gnu: magic を旧 GNU 形式（ustar + 空白 2 つ + NUL）にする。 */
+export interface TarEntry { path: string; data?: Buffer | string; type?: string; linkname?: string; prefix?: string; gnu?: boolean }
 
 /** 試験用の最小 ustar ライター（異常なエントリも作れる）。 */
 export function makeTar(entries: TarEntry[], opts: { badChecksum?: boolean } = {}): Buffer {
@@ -31,7 +32,8 @@ export function makeTar(entries: TarEntry[], opts: { badChecksum?: boolean } = {
     h.fill(' ', 148, 156)
     h.write(e.type ?? '0', 156)
     if (e.linkname !== undefined) h.write(e.linkname, 157, 100, 'utf8')
-    h.write(`ustar${NUL}00`, 257)
+    h.write(e.gnu ? `ustar  ${NUL}` : `ustar${NUL}00`, 257)
+    if (e.prefix !== undefined) h.write(e.prefix, 345, 155, 'utf8')
     let sum = 0
     for (const b of h) sum += b
     if (opts.badChecksum) sum += 1

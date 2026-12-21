@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gunzipSync, gzipSync } from 'node:zlib'
@@ -11,6 +11,7 @@ import {
 } from '@kuroco/contract'
 import { createKuroco, detectHostTarget, type StoreLimits } from '../src/index.js'
 import { assert, runAll, test } from './harness.js'
+import { publishPack } from '../src/publish.js'
 import { makeTar, packEntries, startServer, type TarEntry } from './util.js'
 
 const runtimeName = (globalThis as { Bun?: { version: string } }).Bun ? `bun ${(globalThis as unknown as { Bun: { version: string } }).Bun.version}` : `node ${process.versions.node}`
@@ -36,10 +37,23 @@ interface SetupOpt {
   listSha?: (real: string) => string
   target?: Target
 }
+/** 試験が作った一時 dir。プロセスの終了時に必ず消す（試験の失敗・例外での終了でも）。 */
+const temps: string[] = []
+function tmp(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix))
+  temps.push(d)
+  return d
+}
+process.on('exit', () => {
+  for (const d of temps) {
+    try { rmSync(d, { recursive: true, force: true }) } catch { /* 消せない物は残す */ }
+  }
+})
+
 let siteNo = 0
 function setup(o: SetupOpt = {}) {
   const prefix = `/${o.auth ? 'auth' : 'pub'}/s${siteNo++}`
-  const dir = mkdtempSync(join(tmpdir(), 'kuroco-store-'))
+  const dir = tmp('kuroco-store-')
   const shas: Record<string, string> = {}
   const tgzs: Record<string, Buffer> = {}
   const target = o.target ?? T
@@ -759,13 +773,13 @@ test('archive whose entries start with ./ (and a ./ entry itself) is accepted', 
 for (const [label, fmt] of [['--format=ustar ', ['--format=ustar']], ['', []]] as Array<[string, string[]]>) test(`archive made with tar czf x.tar.gz ${label}-C dir . is accepted${label === '' ? ' (pax headers on macOS)' : ''}`, async () => {
   const e = setup({
     archive: (_v, en) => {
-      const src = mkdtempSync(join(tmpdir(), 'kuroco-tar-src-'))
+      const src = tmp('kuroco-tar-src-')
       for (const x of en) {
         const f = join(src, x.path)
         mkdirSync(dirname(f), { recursive: true })
         writeFileSync(f, x.data ?? '')
       }
-      const out = join(mkdtempSync(join(tmpdir(), 'kuroco-tar-out-')), 'x.tar.gz')
+      const out = join(tmp('kuroco-tar-out-'), 'x.tar.gz')
       if (label === '') {
         // 生のバイト列の拡張属性を付ける（macOS 以外では付かなくてよい）
         try { execFileSync('xattr', ['-wx', 'com.example.kuroco', 'ff00fe', join(src, 'index.json')], { stdio: 'ignore' }) } catch { /* 付けられない環境 */ }
@@ -911,18 +925,18 @@ test('GNU long name headers count toward the entry limit', async () => {
 const gnuTarBin = ['tar', 'gtar'].find((b) => {
   try { return execFileSync(b, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).includes('GNU tar') } catch { return false }
 })
-test(`archive made with GNU tar in its default (gnu) format with a path over 100 characters is accepted${gnuTarBin === undefined ? ' (SKIPPED: no GNU tar on this machine)' : ''}`, async () => {
-  if (gnuTarBin === undefined) return
+test('archive made with GNU tar in its default (gnu) format with a path over 100 characters is accepted', async () => {
+  if (gnuTarBin === undefined) throw new Error('unreachable: this test is skipped without GNU tar')
   const long = `plugins/alpha/extra/${Array.from({ length: 3 }, () => 'd'.repeat(60)).join('/')}/note.txt`
   const e = setup({
     archive: (_v, en) => {
-      const src = mkdtempSync(join(tmpdir(), 'kuroco-gnutar-src-'))
+      const src = tmp('kuroco-gnutar-src-')
       for (const x of [...en, { path: long, data: 'long' } as TarEntry]) {
         const f = join(src, x.path)
         mkdirSync(dirname(f), { recursive: true })
         writeFileSync(f, x.data ?? '')
       }
-      const out = join(mkdtempSync(join(tmpdir(), 'kuroco-gnutar-out-')), 'x.tar.gz')
+      const out = join(tmp('kuroco-gnutar-out-'), 'x.tar.gz')
       execFileSync(gnuTarBin, ['--format=gnu', '-czf', out, '-C', src, '.'], { stdio: 'ignore' })
       const gz = readFileSync(out)
       assert.ok(tarTypes(gz).includes('L'), 'expected GNU long name headers')
@@ -935,7 +949,7 @@ test(`archive made with GNU tar in its default (gnu) format with a path over 100
   assert.ok(stored.some((x) => x.endsWith(long)), 'the long path is stored')
   const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
   assert.equal(last(ev).status, 'completed')
-})
+}, { skip: gnuTarBin === undefined ? 'no GNU tar on this machine' : false })
 
 const badGnu: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
   ['GNU long name with ..', (_v, en) => [...en, gnuL('../evil.mjs'), extraFile], 'tar_path'],
@@ -1199,6 +1213,139 @@ test('the expectedDigest of an aborted waiter is dropped: when the remaining cal
   assert.equal(server.count(`${e.prefix}/versions.json`), 1)
   assert.equal(server.count(e.archivePath('2.0.0')), 0)
   assert.deepEqual(published(e.dir), [])
+})
+
+// minor-2: ustar の prefix と GNU の長い名前
+const EXTRA_DIR = 'plugins/alpha/extra'
+const packHas = (e: Env, rel: string): boolean => existsSync(join(e.dir, 'packs', '2.0.0', TDIR, e.shas['2.0.0'] as string, rel))
+const storedAll = (e: Env): string[] => (readdirSync(e.dir, { recursive: true }) as string[]).map((x) => x.split(String.fromCharCode(92)).join('/'))
+
+test('ustar prefix is applied only when the magic is POSIX ustar; the same bytes in a GNU-format header are not read as a prefix', async () => {
+  const e = setup({
+    archive: (_v, en) => [
+      ...en,
+      { path: 'posix.txt', prefix: EXTRA_DIR, data: 'a' },
+      { path: `${EXTRA_DIR}/gnu.txt`, prefix: '14371573013', gnu: true, data: 'b' },
+    ],
+  })
+  await prep(e, '2.0.0')
+  assert.equal(packHas(e, `${EXTRA_DIR}/posix.txt`), true)
+  assert.equal(packHas(e, 'posix.txt'), false)
+  assert.equal(packHas(e, `${EXTRA_DIR}/gnu.txt`), true)
+  assert.ok(!storedAll(e).some((x) => x.includes('14371573013')), 'the GNU-format field is not used as a prefix')
+})
+
+test('ustar prefix together with a GNU long name: the long name wins and the prefix is not used', async () => {
+  const e = setup({ archive: (_v, en) => [...en, gnuL(`${EXTRA_DIR}/from-l.txt`), { path: 'placeholder-p', prefix: 'unused-prefix', data: 'c' }] })
+  await prep(e, '2.0.0')
+  assert.equal(packHas(e, `${EXTRA_DIR}/from-l.txt`), true)
+  assert.ok(!storedAll(e).some((x) => x.includes('unused-prefix') || x.includes('placeholder-p')), 'the prefix and the header name are not used')
+})
+
+test('pax header followed by a GNU long name (x then L): accepted, and the pax path wins', async () => {
+  const e = setup({
+    archive: (_v, en) => [...en, paxX([paxRec('path', `${EXTRA_DIR}/x-then-l-pax.txt`)]), gnuL(`${EXTRA_DIR}/x-then-l-gnu.txt`), { path: 'placeholder-q', data: 'd' }],
+  })
+  await prep(e, '2.0.0')
+  assert.equal(packHas(e, `${EXTRA_DIR}/x-then-l-pax.txt`), true)
+  assert.ok(!storedAll(e).some((x) => x.includes('x-then-l-gnu') || x.includes('placeholder-q')), 'the L name and the header name are not used')
+})
+
+test('GNU long name followed by a directory entry: the name is applied to the directory', async () => {
+  const longDir = `${EXTRA_DIR}/${'d'.repeat(120)}`
+  const e = setup({
+    archive: (_v, en) => [...en, gnuL(`${longDir}/`), { path: 'placeholder-d/', type: '5' }, gnuL(`${longDir}/f.txt`), { path: 'placeholder-f', data: 'e' }],
+  })
+  await prep(e, '2.0.0')
+  assert.equal(packHas(e, `${longDir}/f.txt`), true)
+  assert.ok(!storedAll(e).some((x) => x.includes('placeholder-')), 'header names are not used')
+})
+
+test('reject archive: GNU long name for a directory, then a file with the same path (nothing published)', async () => {
+  const e = setup({
+    archive: (_v, en) => [...en, gnuL(`${EXTRA_DIR}/dd/`), { path: 'placeholder-d/', type: '5' }, gnuL(`${EXTRA_DIR}/dd`), { path: 'placeholder-e', data: 'x' }],
+  })
+  await rejectsWith(prep(e, '2.0.0'), 'integrity', 'tar_duplicate')
+  assert.deepEqual(published(e.dir), [])
+  assert.deepEqual(staged(e.dir), [])
+})
+
+// minor-1: 公開のやり直し（rename の直前に別の準備が割り込んだ時）
+function publishFixture() {
+  const store = tmp('kuroco-publish-')
+  const dir = join(store, 'packs', 'v', 't', 's')
+  return {
+    store,
+    dir,
+    valid: (): boolean => existsSync(join(dir, 'ok.txt')),
+    files: [{ path: 'ok.txt', data: Buffer.from('ok') }, { path: 'sub/a.txt', data: Buffer.from('a') }],
+    tmpLeft: (): string[] => readdirSync(join(store, 'tmp')),
+  }
+}
+const putBroken = (dir: string): void => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'broken.txt'), 'x') }
+
+test('publish retry: a broken pack that appears at the destination just before the rename is moved aside and the publish is retried', () => {
+  const f = publishFixture()
+  putBroken(f.dir)
+  const calls: string[] = []
+  publishPack(f.store, f.files, f.dir, true, f.valid, {
+    rename: (from, to) => {
+      calls.push(to === f.dir ? 'publish' : 'aside')
+      // 1 回目の公開の直前に、別の準備が壊れた物を置いた
+      if (to === f.dir && calls.filter((c) => c === 'publish').length === 1) putBroken(f.dir)
+      renameSync(from, to)
+    },
+  })
+  assert.deepEqual(calls, ['aside', 'publish', 'aside', 'publish'])
+  assert.equal(readFileSync(join(f.dir, 'ok.txt'), 'utf8'), 'ok')
+  assert.equal(readFileSync(join(f.dir, 'sub', 'a.txt'), 'utf8'), 'a')
+  assert.equal(existsSync(join(f.dir, 'broken.txt')), false)
+  assert.deepEqual(f.tmpLeft(), [])
+})
+
+test('publish retry: when the rename fails and the destination is gone again (another preparer moved it aside), the publish is retried', () => {
+  const f = publishFixture()
+  putBroken(f.dir)
+  let publishes = 0
+  publishPack(f.store, f.files, f.dir, true, f.valid, {
+    rename: (from, to) => {
+      if (to === f.dir && publishes++ === 0) throw Object.assign(new Error('ENOTEMPTY: directory not empty'), { code: 'ENOTEMPTY' })
+      renameSync(from, to)
+    },
+  })
+  assert.equal(publishes, 2)
+  assert.equal(readFileSync(join(f.dir, 'ok.txt'), 'utf8'), 'ok')
+  assert.deepEqual(f.tmpLeft(), [])
+})
+
+test('publish retry: a valid pack that another preparer published just before the rename is kept (not moved aside)', () => {
+  const f = publishFixture()
+  putBroken(f.dir)
+  const calls: string[] = []
+  publishPack(f.store, f.files, f.dir, true, f.valid, {
+    rename: (from, to) => {
+      calls.push(to === f.dir ? 'publish' : 'aside')
+      if (to === f.dir) { mkdirSync(f.dir, { recursive: true }); writeFileSync(join(f.dir, 'ok.txt'), 'other') }
+      renameSync(from, to)
+    },
+  })
+  assert.deepEqual(calls, ['aside', 'publish'])
+  assert.equal(readFileSync(join(f.dir, 'ok.txt'), 'utf8'), 'other')
+  assert.deepEqual(f.tmpLeft(), [])
+})
+
+test('publish retry: gives up with fetch/store_write_failed after a bounded number of attempts and leaves no stage', () => {
+  const f = publishFixture()
+  let publishes = 0
+  throwsWith(() => publishPack(f.store, f.files, f.dir, true, f.valid, {
+    rename: (from, to) => {
+      if (to === f.dir) { publishes++; throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }) }
+      renameSync(from, to)
+    },
+  }), 'fetch', 'store_write_failed')
+  assert.equal(publishes, 4)
+  assert.equal(existsSync(f.dir), false)
+  assert.deepEqual(f.tmpLeft(), [])
 })
 
 const failed = await runAll()
