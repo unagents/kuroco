@@ -130,6 +130,26 @@ try {
   check('inspectSource: source outside the allow-list is refused', o === 'fetch/source_not_allowed', { error: o })
   const h = await errOf(kuroco.inspectSource({ versionListUrl: `http://127.0.0.1:${u.port}${u.pathname}` }))
   check('inspectSource: non-https is refused', h === 'fetch/not_https', { error: h })
+
+  // 自己完結の形（a: bundle / b: パック内相対 import / c-missing: 解決できない bare import / c-inpack: パック内 node_modules への bare import）
+  const shapeRun = async (c, requestId) => {
+    const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.shapes.versionListUrl }, version: c.version, target: T })
+    const a = kuroco.createAgent(p.ref, { pluginId: c.id, hostDeps })
+    const ev = await collect(await a.start(req(requestId, {})))
+    return { text: texts(ev), terminal: term(ev) }
+  }
+  const shapeOk = (c, r) => r.terminal?.status === 'completed' && r.text.join() === `${c.id} dep=${cfg.shapes.expectText}`
+  for (const c of cfg.shapes.cases) {
+    const r = await shapeRun(c, `shape-${c.kind}`)
+    if (c.expect === 'completed') check(`shape ${c.kind}: self-contained pack loads and completes`, shapeOk(c, r), r)
+    else if (c.expect === 'load-failed') {
+      check(`shape ${c.kind}: unresolvable bare import is a typed load failure (failed terminal, no throw)`,
+        r.text.length === 0 && r.terminal?.status === 'failed' && r.terminal?.failure?.category === 'load' && r.terminal?.failure?.code === 'import_failed', r)
+    } else console.log(JSON.stringify({ record: `shape ${c.kind}: observed only, not a pass/fail check`, detail: r }))
+  }
+  const firstOk = cfg.shapes.cases.find((c) => c.expect === 'completed')
+  const again = await shapeRun(firstOk, 'shape-after-failure')
+  check('shape: after a load failure the host process keeps running other packs', shapeOk(firstOk, again), again)
 } catch (e) {
   check('host ran without an unexpected exception', false, { error: e instanceof Error ? (e.stack ?? e.message) : String(e) })
 }
