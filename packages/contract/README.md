@@ -16,9 +16,18 @@ npm run test:node
 npm run test:bun   # PATH に bun が必要
 ```
 
+## プラグイン作者向けの条件
+仕様 §3（パッケージマネージャ起動・未宣言依存のネット取得はしない、entrypoint はパック内 ESM のみ）と §5（Bun 単体実行ファイルで repo 外パックを同じ I/F で使う）からの帰結。
+- 配布物は自己完結にする。runtime は固定入口を file: URL で動的 import するだけで、依存の解決や取得はしない
+- 依存は入口へ bundle するか、パック内のファイルを相対パスで import する。bare import は `node:` 組み込みだけにする
+- native addon はパック内に置き、相対パスで読む
+- 解決できない import は、runtime が型付きのロード失敗（`load`）として返す。準備時にコードの静的な走査はしない
+- 入口の既定 export は `AgentPlugin`（`create(deps)` → `{ probe, start }`）。`start` が返す run は `events` / `send?` / `interrupt` / `close` を持ち、終端イベントはちょうど 1 回
+- モードの id は自由な文字列。契約は語彙を固定しない。`start` は `mode` の完全一致だけを受け、別モードへ代替しない
+
 ## 仕様が名前・値を定めていない箇所（本実装での選択）
 スキーマ確定後の変更は、親 Issue #1 へ影響を記録すること。
-- ターゲットの値域: os=linux|darwin|win32, cpu=x64|arm64, libc=glibc|musl, runtime=node|bun
+- ターゲットの値域: os は `process.platform` の値（aix|android|darwin|freebsd|linux|openbsd|sunos|win32）、cpu は `process.arch` の値（arm|arm64|ia32|loong64|mips|mipsel|ppc64|riscv64|s390x|x64）、libc=glibc|musl、runtime=node|bun（libc・runtime は省略 = 不問）。型と実行時検査の両方で固定
 - capabilities = `{ modes: [{id, send}], resume }`、設定の型 = string|number|boolean
 - 失敗分類: unsupported / fetch / integrity / contract / load / start / run / aborted
 - イベント: output / approval / terminal（`seq` は run 内 0 起点の連番）
@@ -26,5 +35,6 @@ npm run test:bun   # PATH に bun が必要
 - entrypoint は `.js`/`.mjs` のみ（Node が型解釈を誤らないため、fixture は `.mjs`）
 - パスは `[A-Za-z0-9._/-]` のみ許可（%・?・#・空白・制御文字・`:`・`\` を拒否）。basename が拡張子だけのものも拒否
 - settings キーは `[A-Za-z][A-Za-z0-9_]{0,63}`（`__proto__` を拒否）
-- models は既定が 0 件でも可、2 件以上は不可（仕様に明記なし。要確認）
+- models は 1 件以上で、`default: true` はちょうど 1 件。0 件・既定無し・複数既定は不正 manifest
+- 設定の `values`（任意）は選べる値の一覧で、`type` と同じ型・1 件以上・重複なし。`default` は `values` に含まれる事。`resolveSettings` は `values` 外の値を `enum` で拒否する
 - ホスト公開APIの型（`src/host.ts`）: `PreparedInfo = { source, version, target, sha256, plugins: PluginInfo[] }`、`PluginInfo = { pluginId, version, contractVersion, capabilities, targets, models, settings }`、`listModels` は `ModelInfo[]`（= `{ id, displayName, default? }`）。取得元は `{ versionListUrl }`。型付き設定は `start` の依頼（`StartRequest.settings`）で渡す
