@@ -27,15 +27,29 @@ npm run test:bun
 ## 仕様が名前・値を定めていない箇所（本実装での選択）
 - `store = { dir, limits }`。`limits` は `maxVersionListBytes` / `maxArchiveBytes` / `maxExtractedBytes` / `maxEntries` の4つで、すべて必須
 - `resolveSourceAccess(url)` は `{ allowed, headers?, ca? }` を返す。版一覧・アーカイブ・リダイレクト先の URL ごとに呼び、ヘッダーはその URL にだけ付ける。リダイレクトは5回まで
-- ストアの配置は `<dir>/packs/<版>/<os+cpu+libc+runtime>/<sha256>/`、作業用は `<dir>/tmp/`。既に在る置き場は再取得せず、索引と manifest を検証し直して使う
+- ストアの配置は `<dir>/packs/<版>/<os+cpu+libc+runtime>/<sha256>/`、作業用は `<dir>/tmp/`。既に在る置き場は再取得せず、索引と manifest を検証し直して使う。検証に失敗した置き場（破損）は退けて取得し直し、置き換える。crash で残った古い `tmp/stage-*`・`tmp/trash-*` は準備時に消す
 - `expectedDigest` が版一覧のダイジェストと違えば、取得せずに整合性失敗にする
 - `preparePlugin`・`listModels`・`createAgent` は `target` をホストが指定した値のまま使い、実行中のプロセスとは照合しない（他対象の成果物も準備・照会できる）
 - `agent.start` は準備済みの `target` を実行中のプロセスと照合する。os・cpu は一致、libc・runtime は対象が指定した時だけ一致を求め、合わなければコードを読まずに `unsupported/target_mismatch` の終端を返す。実行中のプロセスの対象は `detectHostTarget()` で得られる（libc は linux だけで調べ、判定できなければ libc を要求する対象は未対応）
-- tar は通常ファイルとディレクトリだけ受け付ける（リンク・pax／GNU 拡張ヘッダーは拒否）。大文字小文字だけが違うパスも重複として拒否。権限ビットは使わない
-- `agent.start` の開始失敗（未対応・契約不一致・ロード失敗・起動失敗）は reject せず、`failed` の終端1件を持つハンドルで返す。`requestId` が不正な時だけ reject する
+- tar は通常ファイルとディレクトリだけ受け付ける（リンク・pax／GNU 拡張ヘッダーは拒否）。大文字小文字だけが違うパスも重複として拒否。権限ビットは使わない。パス先頭の `./` と `./` 自体の entry は正規化して受け入れる（`..`・絶対パス・リンク・重複の拒否は変わらない）。macOS の bsdtar は `tar czf x.tar.gz -C dir .` で pax 拡張ヘッダーを出し（`COPYFILE_DISABLE=1` でも消えない）、そのままでは拒否されるので `--format=ustar` を付けて作る
+- `agent.start` の開始失敗（未対応・契約不一致・ロード失敗・起動失敗）は reject せず、`failed` の終端1件を持つハンドルで返す。reject するのは `requestId` が不正な時と、同じ agent で実行中の `requestId` と重なる時（`unsupported/duplicate_request_id`）だけ。run が終われば同じ id をまた使える
 - `probe` は `start` のたびに呼ぶ。`available: false` は `unsupported/unavailable`
 - プラグインの `seq` は 0 起点の連番である事を検査し、ずれは契約不一致にする
-- 中断・close を求めた後に、終端なしの終了や例外になった場合は `cancelled` で終端する
+- 開始の途中（import・probe・プラグインの `start`）で `signal` が中断された時は、起動失敗ではなく `cancelled` の終端にする
+- interrupt の後でも、`cancelled` になるのはプラグインが `cancelled` 終端を出した時だけ。途中の例外や終端なしの終了は、interrupt の後でも `failed` にする。close した run は `cancelled` で終端する
+- `requestApproval` は、プラグインが渡した `requestId` がその agent で実行中の物でなければ、ホストへ問い合わせずに `contract/approval_request_id` で断る。保留中の承認要求は、その run の interrupt・close・終端で取り消す
 - `send` は、manifest のモードが `send: true` で、かつプラグインのハンドルが `send` を持つ時だけ公開する
 - `hostDeps` は `log` と `requestApproval` だけをプラグインへ渡す
 - 契約版（`contractVersion`）の照合は `start` 時に行う（準備時は `info.contractVersion` に載せるだけ）
+- 同時の `preparePlugin` は `[版一覧 URL, 版, 対象]` で合流し、取得は 1 回。`expectedDigest` は合流のキーに入れず、呼び出しごとに照合する
+
+## 失敗の分類（取得と準備）
+- 取得したバイト数の制限は `fetch`: 版一覧（`version_list_too_large`）、圧縮アーカイブ（`archive_too_large`）
+- 展開後の中身の制限は `integrity`: 展開サイズ（`extracted_too_large`）、件数（`too_many_entries`）
+- ダイジェストの不一致は `integrity`（`sha256_mismatch`・`digest_mismatch`）
+- ストアへの書き込み失敗は `fetch`（`store_write_failed`）
+
+## 仕様どおりで、変えない点
+- 準備の対象は完全一致（§2）。`preparePlugin` の `target` は `inspectSource` が返した行の `target` をそのまま渡す物で、`start` 側の対象の照合（省略した項目は不問）とは役目が違う
+- 版一覧 URL のクエリは `info` に載る。資格情報は URL に入れず、`resolveSourceAccess` のヘッダーで渡す
+- 取得のタイムアウトは持たない。止めるのは呼び出し側の `signal`

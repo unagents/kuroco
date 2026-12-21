@@ -15,6 +15,8 @@ export interface RunOptions {
   signal?: AbortSignal
   log: (level: 'warn', message: string) => void
   onRelease: () => void
+  /** interrupt の要求時に呼ぶ（保留中の承認要求の取り消し）。 */
+  onInterrupt?: () => void
 }
 
 const CLOSED = Symbol('closed')
@@ -25,6 +27,8 @@ const CLOSED = Symbol('closed')
  * - 終端はちょうど1回だけホストへ渡し、以後は読まない（重複終端・終端後イベントを渡さない）
  * - 読み取りが終端なしで終わった／途中で例外になった時は共通の失敗で終端する
  * - interrupt と close は冪等。close は待機中の読み取りも解放する
+ * - interrupt の後でも、cancelled になるのはプラグインが cancelled 終端を出した時だけ。
+ *   途中例外・終端なしの終了は、interrupt の後でも共通の失敗にする（仕様 §4）
  */
 export function createRun(o: RunOptions): RunHandle {
   let state: RunState = 'starting'
@@ -32,7 +36,6 @@ export function createRun(o: RunOptions): RunHandle {
   const inner = o.inner
   let iterator: AsyncIterator<unknown> | undefined
   let seq = 0
-  let interruptRequested = false
   let closeRequested = false
   let interruptP: Promise<void> | undefined
   let closeP: Promise<void> | undefined
@@ -41,7 +44,6 @@ export function createRun(o: RunOptions): RunHandle {
   const closedSignal = new Promise<typeof CLOSED>((r) => { wakeClosed = () => r(CLOSED) })
 
   function onAbort(): void { void handle.interrupt() }
-  const stopped = (): boolean => interruptRequested || closeRequested || o.signal?.aborted === true
 
   const release = (): Promise<void> => (released ??= (async () => {
     o.signal?.removeEventListener('abort', onAbort)
@@ -70,14 +72,16 @@ export function createRun(o: RunOptions): RunHandle {
         yield failed('run', 'plugin_threw', errText(e)); return
       }
       for (;;) {
+        // close 済みなら読まない（close がプラグインの読み取りを先に終わらせた後の「終端なし」を失敗にしない）
+        if (closeRequested) { yield terminal('cancelled'); return }
         let r: IteratorResult<unknown> | typeof CLOSED
-        try { r = await Promise.race([iterator.next(), closedSignal]) } catch (e) {
-          yield stopped() ? terminal('cancelled') : failed('run', 'plugin_threw', errText(e)); return
+        try { r = await Promise.race([closedSignal, iterator.next()]) } catch (e) {
+          yield failed('run', 'plugin_threw', errText(e)); return
         }
         if (r === CLOSED) { yield terminal('cancelled'); return }
         if (typeof r !== 'object' || r === null) { yield failed('contract', 'invalid_event', 'iterator returned a non-object'); return }
         if (r.done) {
-          yield stopped() ? terminal('cancelled') : failed('run', 'missing_terminal', 'events ended without a terminal event'); return
+          yield failed('run', 'missing_terminal', 'events ended without a terminal event'); return
         }
         const v = validateEvent(r.value)
         if (!v.ok) { yield failed('contract', 'invalid_event', v.issues.map((i) => `${i.path}:${i.code}`).join(', ')); return }
@@ -99,7 +103,7 @@ export function createRun(o: RunOptions): RunHandle {
     events: { [Symbol.asyncIterator]: () => gen },
     interrupt: () => (interruptP ??= (async () => {
       if (state === 'terminal' || state === 'closed') return
-      interruptRequested = true
+      try { o.onInterrupt?.() } catch { /* 取り消しは試みるだけ */ }
       if (!inner) return
       try { await inner.interrupt() } catch (e) { o.log('warn', `plugin interrupt failed: ${errText(e)}`) }
     })()),

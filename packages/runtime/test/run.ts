@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readdirSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import {
   KurocoError, checkEventSequence,
@@ -231,7 +232,7 @@ for (const [name, archive, category, code] of badArchives) {
 const limitCases: Array<[string, Partial<StoreLimits>, string, string]> = [
   ['entry count', { maxEntries: 2 }, 'integrity', 'too_many_entries'],
   ['extracted size', { maxExtractedBytes: 100 }, 'integrity', 'extracted_too_large'],
-  ['archive size', { maxArchiveBytes: 50 }, 'integrity', 'archive_too_large'],
+  ['archive size', { maxArchiveBytes: 50 }, 'fetch', 'archive_too_large'],
   ['version list size', { maxVersionListBytes: 10 }, 'fetch', 'version_list_too_large'],
 ]
 for (const [name, limits, category, code] of limitCases) {
@@ -453,8 +454,8 @@ test('send is exposed only when the manifest mode and the plugin both support it
   const chat = await a.start(req({ scenario: 'echo', text: 'x' }))
   assert.equal(typeof chat.send, 'function')
   await chat.send?.('more')
-  assert.equal((await a.start(req({ scenario: 'ok' }))).send, undefined)
-  assert.equal((await a.start(req({ scenario: 'echo', text: 'x' }, { mode: 'batch' }))).send, undefined)
+  assert.equal((await a.start(req({ scenario: 'ok' }, { requestId: 'r-ok' }))).send, undefined)
+  assert.equal((await a.start(req({ scenario: 'echo', text: 'x' }, { mode: 'batch', requestId: 'r-batch' }))).send, undefined)
   await chat.close()
   await rejectsWith(Promise.resolve().then(() => chat.send?.('late')), 'unsupported', 'not_running')
 })
@@ -493,6 +494,293 @@ test('same module, concurrent runs keep output / cancel / approval isolated', as
   assert.deepEqual(checkEventSequence(cw, 'w'), [])
   assert.deepEqual(loads(), ['synthetic-alpha@2.0.0'])
 })
+
+// ---- review（kuroco-cap）項目 1〜7 の追加試験 ----
+interface Hooks {
+  atImport?: () => Promise<void>
+  failImport?: boolean
+  atProbe?: () => Promise<void>
+  atStart?: () => Promise<void>
+  approvalResult?: string
+}
+const H = ((globalThis as { __kurocoHooks?: Hooks }).__kurocoHooks ??= {})
+const resetHooks = (): void => { for (const k of Object.keys(H)) delete (H as Record<string, unknown>)[k] }
+/** プラグイン側の処理を途中で止めておく門。reached は門に着いた時、release で通す。 */
+function hold() {
+  let reach = (): void => {}
+  let open = (): void => {}
+  const reached = new Promise<void>((ok) => { reach = ok })
+  const gate = new Promise<void>((ok) => { open = ok })
+  return { reached, release: (): void => { open() }, fn: (): Promise<void> => { reach(); return gate } }
+}
+const tick = (ms = 5): Promise<void> => new Promise((ok) => { setTimeout(ok, ms) })
+
+/** 試験から globalThis.__kurocoHooks で操る合成プラグイン（alpha の入口と差し替える）。 */
+const HOOKED = `
+const G = (globalThis.__kurocoHooks ??= {})
+if (G.atImport) await G.atImport()
+if (G.failImport) throw new Error('synthetic import failure')
+export default {
+  create(deps) {
+    return {
+      async probe(_req, signal) {
+        if (G.atProbe) await G.atProbe()
+        if (signal && signal.aborted) throw new Error('probe saw abort')
+        return { available: true }
+      },
+      async start(req, signal) {
+        if (G.atStart) await G.atStart()
+        if (signal && signal.aborted) throw new Error('start saw abort')
+        const scenario = req.input.scenario
+        let seq = 0
+        const ev = (e) => ({ requestId: req.requestId, seq: seq++, ...e })
+        let wake
+        const woken = new Promise((r) => { wake = r })
+        const ask = async (requestId) => {
+          try { await deps.requestApproval({ requestId, approvalId: 'p1', summary: 'synthetic approval' }); return 'resolved' }
+          catch (e) { return e.category + '/' + e.code }
+        }
+        async function* gen() {
+          yield ev({ type: 'output', text: 'started' })
+          if (scenario === 'ok') { yield ev({ type: 'terminal', status: 'completed' }); return }
+          if (scenario === 'foreign-approval') {
+            yield ev({ type: 'output', text: await ask(req.input.other) })
+            yield ev({ type: 'terminal', status: 'completed' })
+            return
+          }
+          if (scenario === 'pending-approval') G.approvalResult = await ask(req.requestId)
+          await woken
+          if (scenario === 'throw-after-interrupt') throw new Error('synthetic failure after interrupt')
+          if (scenario === 'end-after-interrupt') return
+          yield ev({ type: 'terminal', status: 'cancelled' })
+        }
+        return { events: gen(), async interrupt() { wake() }, async close() { wake() } }
+      },
+    }
+  },
+}
+`
+const hooked = (): Env => setup({ archive: (_v, en) => en.map((x) => (x.path.endsWith('alpha/index.mjs') ? { path: x.path, data: HOOKED } : x)) })
+
+// 項目 1（A-1）
+for (const phase of ['import', 'probe', 'start'] as const) {
+  test(`abort during ${phase} ends the run as cancelled, not as a start failure`, async () => {
+    resetHooks()
+    const a = await agentFor(hooked())
+    const g = hold()
+    if (phase === 'import') { H.atImport = g.fn; H.failImport = true }
+    else if (phase === 'probe') H.atProbe = g.fn
+    else H.atStart = g.fn
+    const ac = new AbortController()
+    const starting = a.start(req({ scenario: 'ok' }), ac.signal)
+    await g.reached
+    ac.abort()
+    g.release()
+    const ev = await collect(await starting)
+    assert.deepEqual(ev.map((x) => [x.type, x.seq]), [['terminal', 0]])
+    assert.equal(last(ev).status, 'cancelled')
+    assert.equal(last(ev).failure, undefined)
+    resetHooks()
+    if (phase !== 'import') {
+      // 中断で終えた依頼の requestId は解放されていて、同じ agent で続けて使える
+      assert.equal(last(await collect(await a.start(req({ scenario: 'ok' })))).status, 'completed')
+    }
+  })
+}
+
+test('import failure without an abort stays a load failure', async () => {
+  resetHooks()
+  const a = await agentFor(hooked())
+  H.failImport = true
+  const ev = await collect(await a.start(req({ scenario: 'ok' })))
+  resetHooks()
+  expectFailed(ev, 'load', 'import_failed')
+})
+
+// 項目 2（A-2）
+test('start with a requestId that is already running on the agent is rejected; the id is free again after the run ends', async () => {
+  const a = await agentFor(setup())
+  const h = await a.start(req({ scenario: 'wait' }))
+  const done = collect(h)
+  await rejectsWith(a.start(req({ scenario: 'ok' })), 'unsupported', 'duplicate_request_id')
+  await h.close()
+  assert.equal(last(await done).status, 'cancelled')
+  assert.equal(last(await collect(await a.start(req({ scenario: 'ok' })))).status, 'completed')
+})
+
+test('approval request whose requestId is not running on the agent is rejected without asking the host', async () => {
+  resetHooks()
+  const asked: string[] = []
+  const hostDeps: HostDeps = { log: () => {}, requestApproval: async (r) => { asked.push(r.requestId); return { approved: true } } }
+  const a = await agentFor(hooked(), '2.0.0', 'synthetic-alpha', hostDeps)
+  const ev = await collect(await a.start(req({ scenario: 'foreign-approval', other: 'not-running' })))
+  assert.deepEqual(texts(ev), ['started', 'contract/approval_request_id'])
+  assert.equal(last(ev).status, 'completed')
+  // 終わった依頼の requestId も通さない
+  const ev2 = await collect(await a.start(req({ scenario: 'foreign-approval', other: 'r' }, { requestId: 'r2' })))
+  assert.deepEqual(texts(ev2), ['started', 'contract/approval_request_id'])
+  assert.deepEqual(asked, [])
+})
+
+for (const how of ['interrupt', 'close', 'signal'] as const) {
+  test(`a pending approval request is cancelled on ${how}`, async () => {
+    resetHooks()
+    let onAsk = (): void => {}
+    const askedP = new Promise<void>((ok) => { onAsk = ok })
+    const seen = { aborted: false }
+    const hostDeps: HostDeps = {
+      log: () => {},
+      requestApproval: (_r, s) => new Promise<never>(() => {
+        s?.addEventListener('abort', () => { seen.aborted = true }, { once: true })
+        onAsk()
+      }),
+    }
+    const a = await agentFor(hooked(), '2.0.0', 'synthetic-alpha', hostDeps)
+    const ac = new AbortController()
+    const h = await a.start(req({ scenario: 'pending-approval' }), ac.signal)
+    const done = collect(h)
+    await askedP
+    if (how === 'interrupt') await h.interrupt()
+    else if (how === 'close') await h.close()
+    else ac.abort()
+    const ev = await done
+    await tick()
+    assert.equal(last(ev).status, 'cancelled')
+    assert.equal(seen.aborted, true)
+    assert.equal(H.approvalResult, 'aborted/aborted')
+    resetHooks()
+  })
+}
+
+// 項目 3（A-3）
+const afterInterrupt: Array<[string, string]> = [['throw-after-interrupt', 'plugin_threw'], ['end-after-interrupt', 'missing_terminal']]
+for (const [scenario, code] of afterInterrupt) {
+  test(`interrupt followed by ${scenario} is a failed terminal, not cancelled`, async () => {
+    resetHooks()
+    const h = await (await agentFor(hooked())).start(req({ scenario }))
+    const done = collect(h)
+    await h.interrupt()
+    const ev = await done
+    assert.deepEqual(texts(ev), ['started'])
+    expectFailed(ev, 'run', code)
+  })
+}
+
+// 項目 4（A-5）
+test('store write failure is reported as fetch/store_write_failed and leaves no stage', async () => {
+  const e = setup()
+  writeFileSync(join(e.dir, 'packs'), 'not a directory')
+  await rejectsWith(prep(e, '2.0.0'), 'fetch', 'store_write_failed')
+  assert.deepEqual(staged(e.dir), [])
+})
+
+// 項目 5（A-6）
+test('a corrupt stored pack is fetched again and replaced; later prepares reuse it', async () => {
+  const e = setup()
+  await prep(e, '2.0.0')
+  const manifest = join(e.dir, 'packs', '2.0.0', TDIR, e.shas['2.0.0'] as string, 'plugins', 'alpha', 'manifest.json')
+  const good = readFileSync(manifest, 'utf8')
+  writeFileSync(manifest, '{')
+  const k2 = e.make()
+  const p = await k2.preparePlugin({ source: e.source, version: '2.0.0', target: T })
+  assert.equal(server.count(e.archivePath('2.0.0')), 2)
+  assert.equal(readFileSync(manifest, 'utf8'), good)
+  assert.deepEqual(staged(e.dir), [])
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  assert.equal(e.logs.some((l) => l.level === 'warn' && l.message.includes('store_corrupt')), true)
+  const ev = await collect(await k2.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+  await e.make().preparePlugin({ source: e.source, version: '2.0.0', target: T })
+  assert.equal(server.count(e.archivePath('2.0.0')), 2)
+})
+
+test('prepare sweeps stale tmp/stage-* and tmp/trash-* left by a crash; fresh and unrelated entries stay', async () => {
+  const e = setup()
+  const old = new Date(Date.now() - 60 * 60 * 1000)
+  for (const [name, stale] of [['stage-old', true], ['trash-old', true], ['stage-fresh', false], ['other-old', true]] as Array<[string, boolean]>) {
+    const d = join(e.dir, 'tmp', name)
+    mkdirSync(d, { recursive: true })
+    writeFileSync(join(d, 'leftover'), 'x')
+    if (stale) utimesSync(d, old, old)
+  }
+  await prep(e, '2.0.0')
+  assert.deepEqual(staged(e.dir).sort(), ['other-old', 'stage-fresh'])
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+})
+
+// 項目 6（A-7）
+test('concurrent prepares that differ only in expectedDigest share one fetch; the digest is checked per call', async () => {
+  const e = setup()
+  const real = e.shas['2.0.0'] as string
+  const wrong = 'e'.repeat(64)
+  const r = await Promise.allSettled([prep(e, '2.0.0'), prep(e, '2.0.0', { expectedDigest: real }), prep(e, '2.0.0', { expectedDigest: wrong })])
+  assert.deepEqual(r.map((x) => x.status), ['fulfilled', 'fulfilled', 'rejected'])
+  const third = r[2]
+  if (third?.status !== 'rejected') throw new Error('third prepare must be rejected')
+  const reason = third.reason as KurocoError
+  assert.equal(`${reason.category}/${reason.code}`, 'integrity/digest_mismatch')
+  assert.equal(server.count(e.archivePath('2.0.0')), 1)
+  assert.equal(server.count(`${e.prefix}/versions.json`), 1)
+  // どの呼び出しとも合わない時は、アーカイブを取得しない
+  const e2 = setup()
+  const r2 = await Promise.allSettled([prep(e2, '2.0.0', { expectedDigest: wrong }), prep(e2, '2.0.0', { expectedDigest: 'd'.repeat(64) })])
+  assert.deepEqual(r2.map((x) => x.status), ['rejected', 'rejected'])
+  for (const x of r2) {
+    if (x.status !== 'rejected') continue
+    const err = x.reason as KurocoError
+    assert.equal(`${err.category}/${err.code}`, 'integrity/digest_mismatch')
+  }
+  assert.equal(server.count(e2.archivePath('2.0.0')), 0)
+  assert.deepEqual(published(e2.dir), [])
+})
+
+// 項目 7（A-11）
+const dotSlash = (en: TarEntry[]): TarEntry[] => [{ path: './', type: '5' }, ...en.map((x) => ({ ...x, path: `./${x.path}` }))]
+
+test('archive whose entries start with ./ (and a ./ entry itself) is accepted', async () => {
+  resetLoads()
+  const e = setup({ archive: (_v, en) => dotSlash(en) })
+  const p = await prep(e, '2.0.0')
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  assert.deepEqual(loads(), [])
+  const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+// macOS の bsdtar は拡張属性と mtime のために pax 拡張ヘッダー（type x）を出す。拡張ヘッダーの拒否は保つので、ustar 形式で作る
+test('archive made with tar czf x.tar.gz --format=ustar -C dir . is accepted', async () => {
+  const e = setup({
+    archive: (_v, en) => {
+      const src = mkdtempSync(join(tmpdir(), 'kuroco-tar-src-'))
+      for (const x of en) {
+        const f = join(src, x.path)
+        mkdirSync(dirname(f), { recursive: true })
+        writeFileSync(f, x.data ?? '')
+      }
+      const out = join(mkdtempSync(join(tmpdir(), 'kuroco-tar-out-')), 'x.tar.gz')
+      execFileSync('tar', ['czf', out, '--format=ustar', '-C', src, '.'], { env: { ...process.env, COPYFILE_DISABLE: '1' }, stdio: 'ignore' })
+      return readFileSync(out)
+    },
+  })
+  const p = await prep(e, '2.0.0')
+  assert.deepEqual(published(e.dir), [`2.0.0/${TDIR}/${e.shas['2.0.0']}`])
+  const ev = await collect(await e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps }).start(req({ scenario: 'ok' })))
+  assert.equal(last(ev).status, 'completed')
+})
+
+const badDotSlash: Array<[string, NonNullable<SetupOpt['archive']>, string]> = [
+  ['traversal behind ./', (_v, en) => [...dotSlash(en), { path: './../evil.mjs', data: 'x' }], 'tar_path'],
+  ['duplicate after ./ is normalized', (_v, en) => [...dotSlash(en), { path: (en[0] as TarEntry).path, data: 'x' }], 'tar_duplicate'],
+  ['symlink behind ./', (_v, en) => [...dotSlash(en), { path: './plugins/link', type: '2', linkname: 'index.json' }], 'tar_entry_type'],
+]
+for (const [name, archive, code] of badDotSlash) {
+  test(`reject archive: ${name} (nothing published)`, async () => {
+    const e = setup({ archive })
+    await rejectsWith(prep(e, '2.0.0'), 'integrity', code)
+    assert.deepEqual(published(e.dir), [])
+    assert.deepEqual(staged(e.dir), [])
+  })
+}
 
 const failed = await runAll()
 await server.close()

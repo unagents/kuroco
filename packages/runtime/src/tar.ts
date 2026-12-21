@@ -83,13 +83,17 @@ export function parseTar(tar: Buffer, limits: TarLimits): PackFile[] {
     const type = h[156] ?? 0
     const name = cstr(h.subarray(0, 100))
     const prefix = h.subarray(257, 262).toString('latin1') === 'ustar' ? cstr(h.subarray(345, 500)) : ''
-    const full = prefix !== '' ? `${prefix}/${name}` : name
+    const joined = prefix !== '' ? `${prefix}/${name}` : name
+    // `tar -C dir .` の形（先頭の `./` と、ルートを指す `./` の entry）は正規化して受け入れる
+    const full = joined.startsWith('./') ? joined.slice(2) : joined
     const size = octal(h.subarray(124, 136))
     off += 512
     if (++count > limits.maxEntries) throw bad('too_many_entries', 'entry count exceeds limit')
     if (type === 53) { // '5' directory
       if (size !== 0) throw bad('tar_format', 'directory with data')
-      register(full.endsWith('/') ? full.slice(0, -1) : full, 'dir')
+      const d = full.endsWith('/') ? full.slice(0, -1) : full
+      if (d === '' || d === '.') continue // アーカイブのルート
+      register(d, 'dir')
     } else if (type === 48 || type === 0) { // '0' or NUL: regular file
       register(full, 'file')
       if (off + size > tar.length) throw bad('tar_truncated', 'entry data is truncated')

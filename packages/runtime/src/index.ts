@@ -1,11 +1,11 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   IssueCollector, KurocoError, SHA256_PATTERN, VERSION_PATTERN, assertContractVersion, checkTarget, pluginInfoFromManifest,
   resolveSettings, targetKey, validateAgentInstanceShape, validateAgentPluginShape, validateRunHandleShape, validateVersionList,
-  type Agent, type AgentInstance, type AgentPlugin, type AvailableVersion, type CreateAgentOptions, type HostDeps, type Kuroco,
+  type Agent, type AgentInstance, type AgentPlugin, type ApprovalDecision, type AvailableVersion, type CreateAgentOptions, type HostDeps, type Kuroco,
   type ModelInfo, type PluginManifest, type PluginSource, type PrepareRequest, type PreparedInfo, type PreparedPlugin,
   type PreparedRef, type RunHandle, type StartRequest, type Target, type VersionList,
 } from '@kuroco/contract'
@@ -25,11 +25,18 @@ interface Prepared {
   manifests: Map<string, PluginManifest>
 }
 
-interface Job { ac: AbortController; waiters: number; promise: Promise<Prepared> }
+interface Job { ac: AbortController; waiters: number; wants: Array<string | undefined>; promise: Promise<Prepared> }
+
+/** 実行中（開始中を含む）の依頼。保留中の承認要求は、この依頼の中断・close・終端で取り消す。 */
+interface ActiveRun { token: symbol; approvals: AbortController }
+
+/** これより古い tmp/stage-*・tmp/trash-* を crash の残骸として消す（他プロセスが作業中の物は消さない）。 */
+const STALE_STAGE_MS = 10 * 60 * 1000
 
 interface PrepareArgs { url: string; version: string; target: Target; expectedDigest?: string; signal?: AbortSignal }
 
 const badRequest = (m: string): KurocoError => new KurocoError('unsupported', 'invalid_request', m)
+const digestMismatch = (): KurocoError => new KurocoError('integrity', 'digest_mismatch', 'expectedDigest differs from the digest in the version list')
 
 function sourceUrl(source: unknown): string {
   if (!isObj(source) || typeof source['versionListUrl'] !== 'string') throw badRequest('source.versionListUrl is required')
@@ -83,9 +90,24 @@ export function createKuroco(options: KurocoOptions): Kuroco {
     return v.value
   }
 
-  function publish(files: PackFile[], dir: string): void {
+  /** crash で残った展開途中（stage-*）・退避済み（trash-*）の dir を消す。古い物だけを対象にする。 */
+  function sweepStale(): void {
+    const tmpRoot = join(opt.store.dir, 'tmp')
+    let names: string[]
+    try { names = readdirSync(tmpRoot) } catch { return }
+    const now = Date.now()
+    for (const n of names) {
+      if (!n.startsWith('stage-') && !n.startsWith('trash-')) continue
+      const p = join(tmpRoot, n)
+      try { if (now - statSync(p).mtimeMs >= STALE_STAGE_MS) rmSync(p, { recursive: true, force: true }) } catch { /* 掃除は試みるだけ */ }
+    }
+  }
+
+  /** stage へ書き切ってから rename で公開する。replace の時は、破損した既存の dir を退けてから置き換える。 */
+  function publish(files: PackFile[], dir: string, replace: boolean): void {
     const tmpRoot = join(opt.store.dir, 'tmp')
     let stage: string | undefined
+    let aside: string | undefined
     try {
       mkdirSync(tmpRoot, { recursive: true })
       stage = mkdtempSync(join(tmpRoot, 'stage-'))
@@ -95,38 +117,49 @@ export function createKuroco(options: KurocoOptions): Kuroco {
         writeFileSync(p, f.data, { mode: 0o644, flag: 'wx' })
       }
       mkdirSync(dirname(dir), { recursive: true })
+      if (replace && existsSync(dir)) {
+        aside = mkdtempSync(join(tmpRoot, 'trash-'))
+        renameSync(dir, join(aside, 'pack'))
+      }
       try { renameSync(stage, dir) } catch (e) {
         if (!existsSync(dir)) throw e // 既に在るなら、同じキーを別の準備が先に公開した
       }
     } catch (e) {
-      throw new KurocoError('integrity', 'store_write_failed', errText(e), { cause: e })
+      throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
     } finally {
-      if (stage !== undefined) rmSync(stage, { recursive: true, force: true })
+      for (const d of [stage, aside]) {
+        if (d === undefined) continue
+        try { rmSync(d, { recursive: true, force: true }) } catch { /* 残った物は次の準備の掃除で消す */ }
+      }
     }
   }
 
-  async function doPrepare(a: PrepareArgs, signal: AbortSignal): Promise<Prepared> {
+  async function doPrepare(a: PrepareArgs, signal: AbortSignal, wants: ReadonlyArray<string | undefined>, dead: () => void): Promise<Prepared> {
+    sweepStale()
     const list = await fetchList(a.url, signal)
     const tkey = targetKey(a.target)
     const entry = list.versions.find((e) => e.version === a.version && targetKey(e.target) === tkey)
     if (!entry) throw new KurocoError('unsupported', 'version_not_found', `no entry for ${a.version} @ ${tkey}`)
-    if (a.expectedDigest !== undefined && a.expectedDigest !== entry.sha256) {
-      throw new KurocoError('integrity', 'digest_mismatch', 'expectedDigest differs from the digest in the version list')
-    }
     const sha256 = entry.sha256
+    // expectedDigest の照合は呼び出しごとに行う。合流中のどの呼び出しとも合わない時だけ、アーカイブを取得せずにここで止める
+    if (wants.length > 0 && wants.every((d) => d !== undefined && d !== sha256)) { dead(); throw digestMismatch() }
     const dir = join(opt.store.dir, 'packs', a.version, tkey.replaceAll('/', '+'), sha256)
     const want = { version: a.version, target: a.target, pluginIds: entry.pluginIds }
-    let pack: ValidatedPack
+    let pack: ValidatedPack | undefined
+    let corrupt = false
     if (existsSync(dir)) {
       try {
         pack = validatePack((rel) => { try { return readFileSync(join(dir, rel)) } catch { return undefined } }, want)
       } catch (e) {
-        throw new KurocoError('integrity', 'store_corrupt', `stored pack failed validation: ${errText(e)}`, { cause: e })
+        // 破損した保存物は使わない。取り直して検証に通った時だけ、退けて置き換える
+        corrupt = true
+        log('warn', `stored pack failed validation (store_corrupt), fetching again: ${errText(e)}`)
       }
-    } else {
+    }
+    if (!pack) {
       const archiveUrl = new URL(entry.archive, a.url).href
       const buf = await fetchAllowed(archiveUrl, opt.resolveSourceAccess, limits.maxArchiveBytes,
-        () => new KurocoError('integrity', 'archive_too_large', 'archive exceeds size limit'), signal)
+        () => new KurocoError('fetch', 'archive_too_large', 'archive exceeds size limit'), signal)
       const got = createHash('sha256').update(buf).digest('hex')
       if (got !== sha256) throw new KurocoError('integrity', 'sha256_mismatch', 'archive SHA-256 mismatch')
       const tar = await gunzipLimited(buf, limits.maxExtractedBytes + limits.maxEntries * 1024 + 20480)
@@ -134,7 +167,7 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       const map = new Map(files.map((f) => [f.path, f.data]))
       pack = validatePack((rel) => map.get(rel), want)
       if (signal.aborted) throw aborted()
-      publish(files, dir)
+      publish(files, dir, corrupt)
       log('info', `prepared ${a.version} @ ${tkey}`)
     }
     const info: PreparedInfo = {
@@ -190,16 +223,18 @@ export function createKuroco(options: KurocoOptions): Kuroco {
     async preparePlugin(req: PrepareRequest): Promise<PreparedPlugin> {
       const a = checkPrepare(req)
       if (a.signal?.aborted) throw aborted()
-      const key = JSON.stringify([a.url, a.version, targetKey(a.target), a.expectedDigest ?? null])
+      const key = JSON.stringify([a.url, a.version, targetKey(a.target)])
       let job = inflight.get(key)
       if (!job) {
         const ac = new AbortController()
-        const j: Job = { ac, waiters: 0, promise: doPrepare(a, ac.signal) }
+        const wants: Array<string | undefined> = []
+        const j: Job = { ac, waiters: 0, wants, promise: doPrepare(a, ac.signal, wants, () => { if (inflight.get(key) === j) inflight.delete(key) }) }
         j.promise.catch(() => {}).finally(() => { if (inflight.get(key) === j) inflight.delete(key) })
         inflight.set(key, j)
         job = j
       }
       const j = job
+      j.wants.push(a.expectedDigest)
       j.waiters++
       const p = await new Promise<Prepared>((resolve, reject) => {
         const onAbort = (): void => {
@@ -209,6 +244,7 @@ export function createKuroco(options: KurocoOptions): Kuroco {
         a.signal?.addEventListener('abort', onAbort, { once: true })
         j.promise.then(resolve, reject).finally(() => a.signal?.removeEventListener('abort', onAbort))
       })
+      if (a.expectedDigest !== undefined && a.expectedDigest !== p.info.sha256) throw digestMismatch()
       const ref = Object.freeze({}) as unknown as PreparedRef
       refs.set(ref, p)
       return { info: structuredClone(p.info), ref }
@@ -229,8 +265,30 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       const given = hd as unknown as HostDeps
       // 既知の依存だけを渡す（取得用の資格情報などホスト側の余分なキーを通さない）
       const deps: HostDeps = { log: (e) => given.log(e) }
+      /** この agent で実行中（開始中を含む）の依頼。requestId で分ける。 */
+      const active = new Map<string, ActiveRun>()
       const approve = given.requestApproval
-      if (approve) deps.requestApproval = (r, s) => approve.call(given, r, s)
+      if (approve) {
+        // 承認要求は、この agent で実行中の依頼の requestId だけを通す。依頼の中断・close・終端で取り消す
+        deps.requestApproval = async (r, s) => {
+          const run = isObj(r) && typeof r['requestId'] === 'string' ? active.get(r['requestId']) : undefined
+          if (!run) throw new KurocoError('contract', 'approval_request_id', 'approval requestId does not belong to a running request of this agent')
+          if (run.approvals.signal.aborted || s?.aborted) throw aborted()
+          const ac = new AbortController()
+          const stop = (): void => { ac.abort() }
+          run.approvals.signal.addEventListener('abort', stop, { once: true })
+          s?.addEventListener('abort', stop, { once: true })
+          try {
+            return await new Promise<ApprovalDecision>((resolve, reject) => {
+              ac.signal.addEventListener('abort', () => { reject(aborted()) }, { once: true })
+              Promise.resolve().then(() => approve.call(given, r, ac.signal)).then(resolve, reject)
+            })
+          } finally {
+            run.approvals.signal.removeEventListener('abort', stop)
+            s?.removeEventListener('abort', stop)
+          }
+        }
+      }
       Object.freeze(deps)
 
       let instance: Promise<AgentInstance> | undefined
@@ -253,9 +311,20 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       async function start(req: StartRequest, signal?: AbortSignal): Promise<RunHandle> {
         if (!isObj(req) || typeof req['requestId'] !== 'string' || req['requestId'] === '') throw badRequest('requestId must be a non-empty string')
         const requestId = req.requestId
+        if (active.has(requestId)) throw new KurocoError('unsupported', 'duplicate_request_id', `requestId is already running on this agent: ${requestId}`)
         const token = Symbol(requestId)
-        const base = { requestId, log, onRelease: () => { activeRuns.delete(token) } }
-        const cancelled = (): RunHandle => createRun({ ...base, allowSend: false, pre: { status: 'cancelled' } })
+        const run: ActiveRun = { token, approvals: new AbortController() }
+        active.set(requestId, run)
+        const cancelApprovals = (): void => { run.approvals.abort() }
+        signal?.addEventListener('abort', cancelApprovals, { once: true })
+        const release = (): void => {
+          signal?.removeEventListener('abort', cancelApprovals)
+          cancelApprovals()
+          if (active.get(requestId) === run) active.delete(requestId)
+          activeRuns.delete(token)
+        }
+        const base = { requestId, log, onRelease: release, onInterrupt: cancelApprovals }
+        const cancelled = (): RunHandle => { release(); return createRun({ ...base, allowSend: false, pre: { status: 'cancelled' } }) }
         try {
           if (signal?.aborted) return cancelled()
           // 他対象の成果物は準備・照会だけできる。このホストで動かない対象は、コードを読む前に未対応で返す
@@ -293,6 +362,9 @@ export function createKuroco(options: KurocoOptions): Kuroco {
           const o = { ...base, inner: hv.value, allowSend: mode.send }
           return createRun(signal ? { ...o, signal } : o)
         } catch (e) {
+          // 開始中（import・probe・start）に中断された時は、起動失敗でなく cancelled で終える
+          if (signal?.aborted) return cancelled()
+          release()
           const err = e instanceof KurocoError ? e : new KurocoError('start', 'start_failed', errText(e))
           return createRun({ ...base, allowSend: false, pre: { status: 'failed', failure: err.toFailure() } })
         }
