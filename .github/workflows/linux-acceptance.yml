@@ -1,0 +1,80 @@
+# #9: Linux x64 で候補アーカイブの受入（Node / Bun 単体実行ファイル）を実行する。
+# 実 SDK・実資格情報・実配布サービス・公開操作は使わない。候補アーカイブ自体は成果物に上げない。
+name: linux-acceptance
+
+on:
+  push:
+    branches:
+      - feat/v1-linux-acceptance
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-acceptance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  acceptance:
+    name: linux x64 (Node / Bun standalone)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NODE_VERSION: '24.16.0'
+      BUN_VERSION: '1.3.13'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: 環境
+        run: |
+          uname -srm
+          cat /etc/os-release | head -4
+          ldd --version | head -1
+          echo "node $(node -v) / npm $(npm -v) / bun $(bun -v)"
+          tar --version | head -1
+          openssl version
+          git rev-parse HEAD
+
+      - run: npm ci
+
+      - run: npm run typecheck
+
+      - name: test:node
+        run: npm run test:node
+
+      - name: test:bun
+        run: npm run test:bun
+
+      - name: acceptance (Node / Bun 単体実行ファイル)
+        run: npm run acceptance
+
+      - name: 結果の検査と要約
+        if: always()
+        env:
+          EXPECT_SHA: ${{ github.sha }}
+          EXPECT_PLATFORM: linux
+          EXPECT_ARCH: x64
+          EXPECT_NODE: ${{ env.NODE_VERSION }}
+          EXPECT_BUN: ${{ env.BUN_VERSION }}
+        run: node acceptance/ci-report.mjs
+
+      - name: 結果ファイルを残す
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: acceptance-result-linux-x64
+          path: artifacts/acceptance-result.json
+          if-no-files-found: warn
+          retention-days: 30
