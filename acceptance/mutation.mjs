@@ -17,10 +17,11 @@ const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
 const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
 const LABELS = ['node', 'bun-standalone']
 const RUN_TIMEOUT_RAW = process.env.KUROCO_MUTATION_RUN_TIMEOUT_MS
-const RUN_TIMEOUT_MS = RUN_TIMEOUT_RAW === undefined || RUN_TIMEOUT_RAW === '' ? 600000 : Number(RUN_TIMEOUT_RAW)
+// 受けるのは 10 進の整数（数字だけ）。空文字・小数・符号つき・0x10・1e3 は拒否する（run.mjs の時限値と同じ規則）
+const RUN_TIMEOUT_MS = RUN_TIMEOUT_RAW === undefined ? 600000 : /^[0-9]+$/.test(RUN_TIMEOUT_RAW) ? Number(RUN_TIMEOUT_RAW) : NaN
 // 数でない値・0 以下・setTimeout の上限を超える値は拒否する（NaN では setTimeout がすぐ発火する）
 if (!Number.isFinite(RUN_TIMEOUT_MS) || RUN_TIMEOUT_MS <= 0 || RUN_TIMEOUT_MS > 2147483647) {
-  console.error(`FAILED: KUROCO_MUTATION_RUN_TIMEOUT_MS は 0 より大きく 2147483647 以下の数（ms）で指定する（指定された値: ${JSON.stringify(RUN_TIMEOUT_RAW)}）`)
+  console.error(`FAILED: KUROCO_MUTATION_RUN_TIMEOUT_MS は 1 以上 2147483647 以下の 10 進の整数（ms、数字だけ）で指定する（指定された値: ${JSON.stringify(RUN_TIMEOUT_RAW)}）`)
   process.exit(1)
 }
 // 受入に SIGTERM を送ってから、残りを子孫ごと SIGKILL するまでの猶予

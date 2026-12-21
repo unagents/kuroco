@@ -60,14 +60,18 @@ c-inpack 3 形の依存（どれも `"type": "module"`、置き場は `plugins/s
 さらに、v2 の待機中の依頼を生かしたまま v1 の依頼を interrupt しても v2 の依頼が待機を続け、v2 の別依頼も完了できる事、v1 と v2 で同じ `requestId` を同時に使ってもイベントが混ざらない事を合否にしている。
 待機中の同じ `requestId` を v1 と v2 で同時に使い、v1 だけを interrupt しても v2 の依頼が待機を続け、その後 v2 の依頼も自分の `cancelled` 終端 1 件で終わる事も合否にしている。
 
-「まだ待機中」は、500 ms の間に依頼が終わらない事で確かめる。この長さの根拠は実測で、interrupt してからその依頼の `cancelled` 終端が届くまでは darwin / arm64 の Node 24.16.0 と Bun 1.3.13 単体のどちらでも 0 ms だった（結果ファイルの該当の検査の `interruptToTerminalMs`）。別の版の依頼が巻き込まれるなら同じ経路で終端が届くので、500 ms あれば遅れて届く場合も拾える。これより遅く巻き込まれる場合は、その依頼を後で interrupt した時の検査（自分の終端 1 件、出力は `waiting` だけ）で拾う。
+「まだ待機中」は、既定 500 ms（`KUROCO_ACCEPT_PENDING_WINDOW_MS`）の間に依頼が終わらない事で確かめる。この長さの根拠は実測で、interrupt してからその依頼の `cancelled` 終端が届くまでは darwin / arm64 の Node 24.16.0 と Bun 1.3.13 単体のどちらでも 0 ms だった（結果ファイルの該当の検査の `interruptToTerminalMs`）。別の版の依頼が巻き込まれるなら同じ経路で終端が届くので、500 ms あれば遅れて届く場合も拾える。これより遅く巻き込まれる場合は、その依頼を後で interrupt した時の検査（自分の終端 1 件、出力は `waiting` だけ）で拾う。
 
 ## 時限と出力先
 - ホスト（`host.mjs`）の `start`・イベントの読み切り・interrupt・close には時限（既定 10 秒、`KUROCO_ACCEPT_HOST_STEP_TIMEOUT_MS`）があり、終わらない時は hang せずに検査の不合格になる。版の同時利用の手順がどれか 1 つでも時限を超えるか例外になると、`concurrent versions: every step settled within the time limit` が不合格になる
 - `run.mjs` が起動する子プロセスにも時限がある。既定は各手順 300 秒（`KUROCO_ACCEPT_STEP_TIMEOUT_MS`）、ホストの実行 180 秒（`KUROCO_ACCEPT_HOST_TIMEOUT_MS`）。超えた時は子孫のプロセスごと止めて失敗にし、結果ファイルの `runs[].timedOut` が `true` になる
-- 時限の環境変数（上の 3 つと `KUROCO_ACCEPT_QUIET_MS`、変異確認の `KUROCO_MUTATION_RUN_TIMEOUT_MS`）に、数でない値・0 以下・2147483647 を超える値を指定すると、実行を始めずに失敗で終わる
+- 時限の環境変数（上の 3 つと `KUROCO_ACCEPT_QUIET_MS`・`KUROCO_ACCEPT_PENDING_WINDOW_MS`、変異確認の `KUROCO_MUTATION_RUN_TIMEOUT_MS`）は、1 以上 2147483647 以下の 10 進の整数（数字だけ）で指定する。空文字・数でない値・小数・符号つき・`0x10`・`1e3`・0・2147483647 を超える値を指定すると、実行を始めずに失敗で終わる
 - `run.mjs` は失敗・時限切れ・SIGINT・SIGTERM・SIGHUP で終わる時も、動いている子孫のプロセスを止め、repo の外の作業場所を消す
 - 出力先は環境変数 `KUROCO_ACCEPT_ART` で変えられる。相対パスは実行時の cwd から絶対パスに解決する。指定した場所では、残っている `*.tgz` と `acceptance-result.json` だけを先に消し、ほかの file は消さない（既定の `artifacts/` は丸ごと作り直す）。消すのは通常の file だけで、`*.tgz` という名前のディレクトリは消さず、候補にも数えない。指定した場所がディレクトリでない時と、`acceptance-result.json` が通常の file でない時は失敗で終わる
+
+## 既知の限界
+- 子孫のプロセスは、プロセスグループへの signal で止めている。孫が `setsid` などで別の session（別のプロセスグループ）へ抜けると、時限切れや中断の時にも止まらずに残る。受入が起動する `npm pack`・`npm install`・`bun build`・自前のホストは別の session へ抜けない。`run.mjs` 自体は、この場合も hang せずに失敗で戻る
+- 変異確認（`mutation.mjs`）は、止める時に受入（`run.mjs`）へ SIGTERM を送って受入自身に子孫を止めさせ、猶予 5 秒内に終わらなければ受入のプロセスグループだけを SIGKILL する。`run.mjs` の子は別のプロセスグループで動くので、`run.mjs` が猶予内に signal を処理できなかった時は、その子が残り得る
 
 ## 変異確認
 `npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。build 出力（`packages/runtime/dist`）は読むだけで書き換えない。差し込んだ `index.js` は一時ディレクトリに作り、受入が repo の外へ入れた runtime の写し（一時ディレクトリの `node_modules/@kuroco/runtime`）だけを環境変数 `KUROCO_ACCEPT_RUNTIME_INDEX` で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られ、変異なしの時と SHA-256 が同じ事、受入が写しをその中身で差し替えたという記録（結果ファイルの `runtimeIndexOverride`）も検査する。この記録は「差し替えた」事までで、ホストがその写しを読んだ事は、該当の検査が落ちる事で確かめる。受入の出力先（`KUROCO_ACCEPT_ART`）と、受入が使う一時ディレクトリ（`TMPDIR`）は、この確認の一時ディレクトリの中にし、`artifacts/` は書き換えない。受入は別のプロセスグループで動かし、時限切れ（既定 600 秒、`KUROCO_MUTATION_RUN_TIMEOUT_MS`）・SIGINT・SIGTERM・SIGHUP の時は子孫ごと止める。一時ディレクトリは終わりにも中断の時にも消し、実際に存在しない事を確かめる。

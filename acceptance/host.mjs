@@ -29,11 +29,18 @@ function check(name, ok, detail) {
 }
 const loads = () => [...(globalThis.__kurocoLoads ??= [])]
 // 時限: start とイベントの読み切りが終わらない時は、hang せずに例外にして検査の不合格にする
-// 数でない値・0 以下・setTimeout の上限を超える値は既定に戻す（NaN では setTimeout がすぐ発火する）
-const ms = (v, def) => { const n = Number(v); return v !== null && v !== undefined && v !== '' && Number.isFinite(n) && n > 0 && n <= 2147483647 ? n : def }
-const STEP_MS = ms(cfg.stepTimeoutMs, 10000)
+// 値は run.mjs が環境変数を検証して KUROCO_ACCEPT 経由で渡す。ここでも同じ規則（1 以上 2147483647 以下の整数）で確かめ、外れた値は既定に戻さず失敗で終わる
+const ms = (v, def, name) => {
+  if (v === undefined) return def
+  if (!Number.isInteger(v) || v <= 0 || v > 2147483647) {
+    console.error(`FAILED: KUROCO_ACCEPT の ${name} は 1 以上 2147483647 以下の整数（ms）で指定する（指定された値: ${JSON.stringify(v)}）`)
+    process.exit(1)
+  }
+  return v
+}
+const STEP_MS = ms(cfg.stepTimeoutMs, 10000, 'stepTimeoutMs')
 // 「まだ待機中」を確かめる窓。別の依頼の interrupt が遅れて巻き込む場合を拾える長さにする（根拠は acceptance/README.md）
-const PENDING_MS = ms(cfg.pendingWindowMs, 500)
+const PENDING_MS = ms(cfg.pendingWindowMs, 500, 'pendingWindowMs')
 const within = (p, what, ms = STEP_MS) => {
   let t
   const limit = new Promise((_, no) => { t = setTimeout(() => no(new Error(`timeout: ${what} did not settle within ${ms} ms`)), ms) })
@@ -52,7 +59,7 @@ const req = (requestId, input, extra = {}) => ({ requestId, mode: 'chat', modelI
 const hostDeps = { log: () => {} }
 // 非同期に始まった import が入口を評価し終えるのを待つ（同期の直後では、差し込まれた import を検知できない）
 // 固定の待ちではなく、ロードの記録が呼び出し時点から増えるまで上限つきで見張る。増えたらすぐ戻り、増えなければ上限まで待つ
-const QUIET_MS = ms(cfg.quietMs, 2000)
+const QUIET_MS = ms(cfg.quietMs, 2000, 'quietMs')
 const settle = async () => {
   const base = loads().length
   const end = Date.now() + QUIET_MS

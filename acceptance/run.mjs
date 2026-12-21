@@ -20,10 +20,11 @@ const ART = ART_OVERRIDE ? resolve(ART_OVERRIDE) : join(ROOT, 'artifacts')
 const MAX_TIMER_MS = 2147483647
 function msEnv(name, def) {
   const raw = process.env[name]
-  if (raw === undefined || raw === '') return def
-  const n = Number(raw)
+  if (raw === undefined) return def
+  // 受けるのは 10 進の整数（数字だけ）。空文字・小数・符号つき・0x10・1e3 は拒否する
+  const n = /^[0-9]+$/.test(raw) ? Number(raw) : NaN
   if (!Number.isFinite(n) || n <= 0 || n > MAX_TIMER_MS) {
-    console.error(`FAILED: ${name} は 0 より大きく ${MAX_TIMER_MS} 以下の数（ms）で指定する（指定された値: ${JSON.stringify(raw)}）`)
+    console.error(`FAILED: ${name} は 1 以上 ${MAX_TIMER_MS} 以下の 10 進の整数（ms、数字だけ）で指定する（指定された値: ${JSON.stringify(raw)}）`)
     process.exit(1)
   }
   return n
@@ -33,6 +34,7 @@ const HOST_TIMEOUT_MS = msEnv('KUROCO_ACCEPT_HOST_TIMEOUT_MS', 180000)
 // ホスト（host.mjs）の中の時限。KUROCO_ACCEPT 経由でホストへ渡す
 const HOST_STEP_TIMEOUT_MS = msEnv('KUROCO_ACCEPT_HOST_STEP_TIMEOUT_MS', 10000)
 const HOST_QUIET_MS = msEnv('KUROCO_ACCEPT_QUIET_MS', 2000)
+const HOST_PENDING_WINDOW_MS = msEnv('KUROCO_ACCEPT_PENDING_WINDOW_MS', 500)
 // 対象は実行中の host の os・cpu。runtime は指定しない（Node と Bun 単体実行ファイルの両方で start できる形）。
 const T = { os: process.platform, cpu: process.arch }
 const PACKS = [['1.0.0', ['synthetic-alpha']], ['2.0.0', ['synthetic-alpha', 'synthetic-beta']]]
@@ -43,6 +45,12 @@ const active = new Set()
 let OUT
 function killTree(c) {
   if (!c?.pid) return
+  // leader が終わった後（reap 済み）は、group に誰か残っている時だけ止める。空の group（ESRCH）には何も送らない
+  if (c.exitCode !== null || c.signalCode !== null) {
+    try { process.kill(-c.pid, 0) } catch { return }
+    try { process.kill(-c.pid, 'SIGKILL') } catch { /* 確かめた後に終わった */ }
+    return
+  }
   try { process.kill(-c.pid, 'SIGKILL') } catch { try { c.kill('SIGKILL') } catch { /* 既に終わっている */ } }
 }
 // どの経路で終わっても（失敗・時限切れ・中断・例外）、動いている子孫を止めて repo の外の作業場所を消す
@@ -243,7 +251,7 @@ const foreignCfg = { versionListUrl: `${server.origin}/acc/foreign.json`, versio
 
 async function runHost(label, cmd, args, cwd, storeDir) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS }) } })
+  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS, pendingWindowMs: HOST_PENDING_WINDOW_MS }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)
