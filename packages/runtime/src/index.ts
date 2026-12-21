@@ -311,7 +311,11 @@ export function createKuroco(options: KurocoOptions): Kuroco {
       async function start(req: StartRequest, signal?: AbortSignal): Promise<RunHandle> {
         if (!isObj(req) || typeof req['requestId'] !== 'string' || req['requestId'] === '') throw badRequest('requestId must be a non-empty string')
         const requestId = req.requestId
-        if (active.has(requestId)) throw new KurocoError('unsupported', 'duplicate_request_id', `requestId is already running on this agent: ${requestId}`)
+        if (active.has(requestId)) {
+          // 実行中の依頼には触れず、ほかの開始失敗と同じ形（failed 終端の run）で返す
+          const dup = new KurocoError('unsupported', 'duplicate_request_id', `requestId is already running on this agent: ${requestId}`)
+          return createRun({ requestId, log, onRelease: () => {}, allowSend: false, pre: { status: 'failed', failure: dup.toFailure() } })
+        }
         const token = Symbol(requestId)
         const run: ActiveRun = { token, approvals: new AbortController() }
         active.set(requestId, run)
