@@ -29,7 +29,8 @@ npm run test:bun
 - `resolveSourceAccess(url)` は `{ allowed, headers?, ca? }` を返す。版一覧・アーカイブ・リダイレクト先の URL ごとに呼び、ヘッダーはその URL にだけ付ける。リダイレクトは5回まで
 - ストアの配置は `<dir>/packs/<版>/<os+cpu+libc+runtime>/<sha256>/`、作業用は `<dir>/tmp/`。既に在る置き場は再取得せず、索引と manifest を検証し直して使う
 - `expectedDigest` が版一覧のダイジェストと違えば、取得せずに整合性失敗にする
-- `target` はホストが指定した値をそのまま使い、実行中のプロセスの OS・CPU とは照合しない
+- `preparePlugin`・`listModels`・`createAgent` は `target` をホストが指定した値のまま使い、実行中のプロセスとは照合しない（他対象の成果物も準備・照会できる）
+- `agent.start` は準備済みの `target` を実行中のプロセスと照合する。os・cpu は一致、libc・runtime は対象が指定した時だけ一致を求め、合わなければコードを読まずに `unsupported/target_mismatch` の終端を返す。実行中のプロセスの対象は `detectHostTarget()` で得られる（libc は linux だけで調べ、判定できなければ libc を要求する対象は未対応）
 - tar は通常ファイルとディレクトリだけ受け付ける（リンク・pax／GNU 拡張ヘッダーは拒否）。大文字小文字だけが違うパスも重複として拒否。権限ビットは使わない
 - `agent.start` の開始失敗（未対応・契約不一致・ロード失敗・起動失敗）は reject せず、`failed` の終端1件を持つハンドルで返す。`requestId` が不正な時だけ reject する
 - `probe` は `start` のたびに呼ぶ。`available: false` は `unsupported/unavailable`

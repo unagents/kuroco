@@ -81,6 +81,55 @@ test('settings: defaults filled, undeclared/typed/required rejected', () => {
   assert.ok(inh.ok); if (inh.ok) assert.equal(inh.value['toString'], 'd')
 })
 
+test('settings values: declared choices are enforced at validation and at resolve', () => {
+  const raw = readJson('packs/v2.0.0/plugins/alpha/manifest.json') as { settings: Record<string, unknown> }
+  raw.settings['greeting'] = { type: 'string', default: 'hello', values: ['hello', 'hi'] }
+  raw.settings['retries'] = { type: 'number', values: [0, 1, 3] }
+  const m = validateManifest(raw)
+  assert.ok(m.ok, JSON.stringify(keys(m))); if (!m.ok) return
+  assert.deepEqual(m.value.settings['greeting'], { type: 'string', default: 'hello', values: ['hello', 'hi'] })
+  const ok = resolveSettings(m.value.settings, { greeting: 'hi', retries: 3 })
+  assert.ok(ok.ok); if (ok.ok) assert.deepEqual(ok.value, { simulateUnavailable: false, greeting: 'hi', retries: 3 })
+  // 未指定なら既定値（values の中にある事は manifest 検査で保証済み）
+  const dflt = resolveSettings(m.value.settings, {})
+  assert.ok(dflt.ok); if (dflt.ok) assert.deepEqual(dflt.value, { simulateUnavailable: false, greeting: 'hello' })
+  assert.deepEqual(keys(resolveSettings(m.value.settings, { greeting: 'yo' })), ['settings.greeting:enum'])
+  assert.deepEqual(keys(resolveSettings(m.value.settings, { retries: 2 })), ['settings.retries:enum'])
+  assert.deepEqual(keys(resolveSettings(m.value.settings, { retries: '3' })), ['settings.retries:type'])
+  // info の values は複製（書き換えても manifest は変わらない）
+  const info = pluginInfoFromManifest(m.value)
+  info.settings['greeting']?.values?.pop()
+  assert.equal(m.value.settings['greeting']?.values?.length, 2)
+})
+
+test('models: exactly one default is required', () => {
+  const withModels = (models: unknown[]) => {
+    const raw = readJson('packs/v2.0.0/plugins/alpha/manifest.json') as { models: unknown[] }
+    raw.models = models
+    return validateManifest(raw)
+  }
+  assert.ok(withModels([{ id: 'a', displayName: 'A', default: true }, { id: 'b', displayName: 'B', default: false }]).ok)
+  assert.deepEqual(keys(withModels([])), ['models:empty'])
+  assert.deepEqual(keys(withModels([{ id: 'a', displayName: 'A' }])), ['models:default'])
+  assert.deepEqual(keys(withModels([{ id: 'a', displayName: 'A', default: false }])), ['models:default'])
+  assert.deepEqual(keys(withModels([{ id: 'a', displayName: 'A', default: true }, { id: 'b', displayName: 'B', default: true }])), ['models:default'])
+})
+
+test('target vocabulary: process.platform / process.arch values pass, others are rejected', () => {
+  const withTarget = (t: unknown) => {
+    const raw = readJson('packs/v2.0.0/plugins/alpha/manifest.json') as { targets: unknown[] }
+    raw.targets = [t]
+    return validateManifest(raw)
+  }
+  assert.ok(withTarget({ os: process.platform, cpu: process.arch }).ok, `${process.platform}/${process.arch}`)
+  assert.ok(withTarget({ os: 'freebsd', cpu: 'riscv64', libc: 'musl', runtime: 'bun' }).ok)
+  assert.ok(withTarget({ os: 'win32', cpu: 'ia32' }).ok)
+  assert.deepEqual(keys(withTarget({ os: 'windows', cpu: 'x64' })), ['targets[0].os:enum'])
+  assert.deepEqual(keys(withTarget({ os: 'linux', cpu: 'x86_64' })), ['targets[0].cpu:enum'])
+  assert.deepEqual(keys(withTarget({ os: 'linux', cpu: 'x64', libc: 'uclibc' })), ['targets[0].libc:enum'])
+  assert.deepEqual(keys(withTarget({ os: 'linux', cpu: 'x64', runtime: 'deno' })), ['targets[0].runtime:enum'])
+})
+
 // ---- イベント列の適合性 ----
 for (const f of listJson('event-sequences')) {
   test(`event sequence ${f}`, () => {

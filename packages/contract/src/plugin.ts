@@ -37,6 +37,7 @@ export interface ProbeResult {
 
 export interface StartRequest {
   requestId: string
+  /** manifest の `capabilities.modes[].id` のどれかと完全一致する値。一致しなければ未対応で、別モードへ代替しない。 */
   mode: string
   modelId: string
   /** 入力。JSONで表せる値。 */
@@ -61,7 +62,14 @@ export interface AgentInstance {
   start(req: StartRequest, signal?: AbortSignal): Promise<RunHandle>
 }
 
-/** 作者向け契約。パックの入口はこれに準拠する既定exportにする。 */
+/**
+ * 作者向け契約。パックの入口はこれに準拠する既定exportにする。
+ *
+ * 配布物は自己完結にする（仕様 §3・§5 からの帰結）。runtime は固定入口を file: URL で動的 import するだけで、
+ * パッケージマネージャの起動も未宣言依存の取得もしない。依存は入口へ bundle するか、パック内のファイルを
+ * 相対パスで import する。bare import は `node:` 組み込みだけにする。native addon はパック内に置き、相対パスで読む。
+ * 解決できない import は、runtime が型付きのロード失敗として返す。
+ */
 export interface AgentPlugin {
   create(deps: HostDeps): AgentInstance
 }

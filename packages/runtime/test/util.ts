@@ -43,14 +43,21 @@ export function makeTar(entries: TarEntry[], opts: { badChecksum?: boolean } = {
 }
 
 /** fixture のパック1版を tar エントリにする。入口 `.mjs` には MARK を足す。 */
-export function packEntries(version: string): TarEntry[] {
+export function packEntries(version: string, target?: object): TarEntry[] {
   const out: TarEntry[] = []
   const walk = (dir: string, rel: string): void => {
     for (const d of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
       const r = rel === '' ? d.name : `${rel}/${d.name}`
       if (d.isDirectory()) { walk(join(dir, d.name), r); continue }
       const raw = readFileSync(join(dir, d.name))
-      out.push({ path: r, data: r.endsWith('.mjs') ? Buffer.concat([raw, Buffer.from(MARK)]) : raw })
+      let data: Buffer = r.endsWith('.mjs') ? Buffer.concat([raw, Buffer.from(MARK)]) : raw
+      if (target !== undefined && d.name === 'manifest.json') {
+        // 試験する対象に合わせて manifest の targets を差し替える
+        const m = JSON.parse(raw.toString('utf8')) as { targets: unknown[] }
+        m.targets = [target]
+        data = Buffer.from(JSON.stringify(m))
+      }
+      out.push({ path: r, data })
     }
   }
   walk(join(FIXTURES, 'packs', `v${version}`), '')

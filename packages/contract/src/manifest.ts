@@ -14,9 +14,15 @@ export interface SettingDef {
   type: SettingType
   default?: SettingValue
   required?: boolean
+  /** 選べる値の一覧（`type` と同じ型）。指定があれば、`default` と start 時に渡す値はこの中に限る。 */
+  values?: SettingValue[]
 }
 
 export interface ModeCapability {
+  /**
+   * モードの識別子。自由な文字列で、契約は語彙を固定しない（ホスト製品に依存しない）。
+   * `start` の `mode` はこの id との完全一致だけを受け、別モードへの代替はしない。
+   */
   id: string
   /** このモードで `send` を受け付けるか。 */
   send: boolean
@@ -58,7 +64,7 @@ const SETTING_TYPES = ['string', 'number', 'boolean'] as const
 function checkSettingDef(c: IssueCollector, path: string, v: unknown): SettingDef | undefined {
   if (!isObject(v)) { c.add(path, 'type', 'setting must be an object'); return undefined }
   const before = c.issues.length
-  rejectUnknownKeys(c, path, v, ['type', 'default', 'required'])
+  rejectUnknownKeys(c, path, v, ['type', 'default', 'required', 'values'])
   const type = v['type']
   if (typeof type !== 'string' || !(SETTING_TYPES as readonly string[]).includes(type)) {
     c.add(join(path, 'type'), 'enum', `type must be one of ${SETTING_TYPES.join('|')}`)
@@ -72,8 +78,22 @@ function checkSettingDef(c: IssueCollector, path: string, v: unknown): SettingDe
   if (v['required'] !== undefined && typeof v['required'] !== 'boolean') {
     c.add(join(path, 'required'), 'type', 'required must be a boolean')
   }
+  const values = v['values']
+  if (values !== undefined) {
+    const vp = join(path, 'values')
+    if (!Array.isArray(values)) c.add(vp, 'type', 'values must be an array')
+    else {
+      if (values.length === 0) c.add(vp, 'empty', 'values must not be empty')
+      values.forEach((x: unknown, i: number) => {
+        if (typeof x !== type || (typeof x === 'number' && !Number.isFinite(x))) c.add(join(vp, i), 'type', `value must be of type ${String(type)}`)
+        else if (values.indexOf(x) !== i) c.add(join(vp, i), 'duplicate', 'duplicate value')
+      })
+      if (v['default'] !== undefined && !values.includes(v['default'])) c.add(join(path, 'default'), 'enum', 'default must be one of values')
+    }
+  }
   if (c.issues.length > before) return undefined
   const d: SettingDef = { type: type as SettingType }
+  if (Array.isArray(values)) d.values = [...(values as SettingValue[])]
   if (v['default'] !== undefined) d.default = v['default'] as SettingValue
   if (v['required'] !== undefined) d.required = v['required'] as boolean
   return d
@@ -182,7 +202,8 @@ export function validateManifest(input: unknown): Validation<PluginManifest> {
         models.push(e)
       }
     })
-    if (defaults > 1) c.add('models', 'default', 'at most one model may be default')
+    // 既定はちょうど1件（listModels が既定を返し、runtime は独自フォールバックをしないため）
+    if (marr.length > 0 && defaults !== 1) c.add('models', 'default', 'exactly one model must be default')
   }
 
   const settings: Record<string, SettingDef> = {}
@@ -217,7 +238,7 @@ export function assertContractVersion(manifest: Pick<PluginManifest, 'contractVe
 }
 
 /**
- * 型付き設定を manifest の定義で検証する。未宣言キー・型違い・必須欠落を拒否し、
+ * 型付き設定を manifest の定義で検証する。未宣言キー・型違い・必須欠落・`values` 外の値を拒否し、
  * 既定値を補う。値の代替（別の既定への置換等）はしない。
  */
 export function resolveSettings(
@@ -239,6 +260,10 @@ export function resolveSettings(
     }
     if (typeof v !== def.type || (typeof v === 'number' && !Number.isFinite(v))) {
       c.add(join('settings', k), 'type', `${k} must be ${def.type}`)
+      continue
+    }
+    if (def.values !== undefined && !def.values.includes(v as SettingValue)) {
+      c.add(join('settings', k), 'enum', `${k} must be one of the declared values`)
       continue
     }
     out[k] = v as SettingValue

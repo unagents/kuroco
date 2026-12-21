@@ -1,7 +1,9 @@
 import { IssueCollector, isObject, join, rejectUnknownKeys, type JsonObject } from './result.js'
 
-export const OS_VALUES = ['linux', 'darwin', 'win32'] as const
-export const CPU_VALUES = ['x64', 'arm64'] as const
+/** `process.platform` の値。 */
+export const OS_VALUES = ['aix', 'android', 'darwin', 'freebsd', 'linux', 'openbsd', 'sunos', 'win32'] as const
+/** `process.arch` の値。 */
+export const CPU_VALUES = ['arm', 'arm64', 'ia32', 'loong64', 'mips', 'mipsel', 'ppc64', 'riscv64', 's390x', 'x64'] as const
 export const LIBC_VALUES = ['glibc', 'musl'] as const
 export const RUNTIME_VALUES = ['node', 'bun'] as const
 

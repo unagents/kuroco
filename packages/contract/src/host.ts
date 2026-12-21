@@ -18,6 +18,8 @@ export interface AvailableVersion {
   target: Target
   /** 版一覧に掲載されたアーカイブのSHA-256。 */
   sha256: string
+  /** 版一覧JSONの `archive` をそのまま返す（相対参照は相対のまま。解決済みURLにしない）。取得の入力には使わない。 */
+  archive: string
   pluginIds: string[]
 }
 
@@ -31,7 +33,10 @@ export interface PrepareRequest {
   signal?: AbortSignal
 }
 
-/** `listModels` の要素。検証済みmanifest由来（id・表示名・既定）。独自フォールバックなし。 */
+/**
+ * `listModels` の要素。検証済みmanifest由来（id・表示名・既定）。独自フォールバックなし。
+ * `default` は省略できるが、検証済みmanifestでは `default: true` がちょうど1件ある。
+ */
 export type ModelInfo = ModelEntry
 
 /** プラグイン1件のカタログ用情報。manifest由来でシリアライズ可能。entrypoint等のロード用情報は含めない。 */
@@ -96,6 +101,6 @@ export function pluginInfoFromManifest(m: PluginManifest): PluginInfo {
     capabilities: { modes: m.capabilities.modes.map((x) => ({ ...x })), resume: m.capabilities.resume },
     targets: m.targets.map((t) => ({ ...t })),
     models: m.models.map((x) => ({ ...x })),
-    settings: Object.fromEntries(Object.entries(m.settings).map(([k, d]) => [k, { ...d }])),
+    settings: Object.fromEntries(Object.entries(m.settings).map(([k, d]) => [k, d.values ? { ...d, values: [...d.values] } : { ...d }])),
   }
 }

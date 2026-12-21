@@ -1,0 +1,67 @@
+{
+  "description": "values に重複",
+  "expect": [
+    "settings.greeting.values[1]:duplicate"
+  ],
+  "input": {
+    "schemaVersion": 1,
+    "pluginId": "synthetic-alpha",
+    "version": "2.0.0",
+    "contractVersion": 1,
+    "entrypoint": "plugins/alpha/index.mjs",
+    "capabilities": {
+      "modes": [
+        {
+          "id": "chat",
+          "send": true
+        },
+        {
+          "id": "batch",
+          "send": false
+        }
+      ],
+      "resume": true
+    },
+    "targets": [
+      {
+        "os": "linux",
+        "cpu": "x64",
+        "runtime": "node"
+      },
+      {
+        "os": "linux",
+        "cpu": "x64",
+        "runtime": "bun"
+      }
+    ],
+    "models": [
+      {
+        "id": "syn-small",
+        "displayName": "Synthetic Small",
+        "default": true
+      },
+      {
+        "id": "syn-large",
+        "displayName": "Synthetic Large"
+      }
+    ],
+    "settings": {
+      "simulateUnavailable": {
+        "type": "boolean",
+        "default": false
+      },
+      "greeting": {
+        "type": "string",
+        "default": "hello",
+        "values": [
+          "hello",
+          "hello"
+        ]
+      },
+      "retries": {
+        "type": "number",
+        "required": false
+      }
+    }
+  }
+}

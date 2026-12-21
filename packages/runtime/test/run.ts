@@ -6,9 +6,9 @@ import { gzipSync } from 'node:zlib'
 import {
   KurocoError, checkEventSequence,
   type HostDeps, type LogEntry, type OutputEvent, type PrepareRequest, type RunEvent, type RunHandle, type SettingValue,
-  type StartRequest, type TerminalEvent,
+  type StartRequest, type Target, type TerminalEvent,
 } from '@kuroco/contract'
-import { createKuroco, type StoreLimits } from '../src/index.js'
+import { createKuroco, detectHostTarget, type StoreLimits } from '../src/index.js'
 import { assert, runAll, test } from './harness.js'
 import { makeTar, packEntries, startServer, type TarEntry } from './util.js'
 
@@ -16,8 +16,11 @@ const runtimeName = (globalThis as { Bun?: { version: string } }).Bun ? `bun ${(
 console.log(`runtime: ${runtimeName}`)
 
 const server = await startServer()
-const T = { os: 'linux', cpu: 'x64', runtime: 'node' } as const
-const TDIR = 'linux+x64+-+node'
+/** 実行中のホストで動く対象（libc・runtime は不問）。 */
+const T = { os: process.platform, cpu: process.arch } as Target
+const TDIR = `${process.platform}+${process.arch}+-+-`
+/** ホストと OS・CPU が違う対象。 */
+const OTHER: Target = process.platform === 'linux' && process.arch === 'x64' ? { os: 'darwin', cpu: 'arm64' } : { os: 'linux', cpu: 'x64' }
 const LIMITS: StoreLimits = { maxVersionListBytes: 65536, maxArchiveBytes: 1 << 20, maxExtractedBytes: 1 << 20, maxEntries: 100 }
 const PACKS: Array<[string, string[]]> = [['1.0.0', ['synthetic-alpha']], ['2.0.0', ['synthetic-alpha', 'synthetic-beta']]]
 const sha = (b: Buffer): string => createHash('sha256').update(b).digest('hex')
@@ -30,6 +33,7 @@ interface SetupOpt {
   limits?: Partial<StoreLimits>
   archive?: (version: string, entries: TarEntry[]) => TarEntry[] | Buffer
   listSha?: (real: string) => string
+  target?: Target
 }
 let siteNo = 0
 function setup(o: SetupOpt = {}) {
@@ -37,13 +41,14 @@ function setup(o: SetupOpt = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'kuroco-store-'))
   const shas: Record<string, string> = {}
   const tgzs: Record<string, Buffer> = {}
+  const target = o.target ?? T
   const versions = PACKS.map(([version, pluginIds]) => {
-    const made = o.archive ? o.archive(version, packEntries(version)) : packEntries(version)
+    const made = o.archive ? o.archive(version, packEntries(version, target)) : packEntries(version, target)
     const tgz = Buffer.isBuffer(made) ? made : gzipSync(makeTar(made))
     server.routes.set(`${prefix}/${version}.tar.gz`, { body: tgz })
     shas[version] = sha(tgz)
     tgzs[version] = tgz
-    return { version, target: T, archive: `${version}.tar.gz`, sha256: o.listSha ? o.listSha(sha(tgz)) : sha(tgz), pluginIds }
+    return { version, target, archive: `${version}.tar.gz`, sha256: o.listSha ? o.listSha(sha(tgz)) : sha(tgz), pluginIds }
   })
   server.routes.set(`${prefix}/versions.json`, { body: JSON.stringify({ schemaVersion: 1, versions }) })
   const source = { versionListUrl: `${server.origin}${prefix}/versions.json` }
@@ -57,12 +62,12 @@ function setup(o: SetupOpt = {}) {
   const make = (d: string = dir) => createKuroco({
     store: { dir: d, limits: { ...LIMITS, ...o.limits } }, resolveSourceAccess: access, log: (e) => { logs.push(e) },
   })
-  return { prefix, dir, source, kuroco: make(), make, logs, shas, tgzs, archivePath: (v: string) => `${prefix}/${v}.tar.gz` }
+  return { prefix, dir, source, target, kuroco: make(), make, logs, shas, tgzs, archivePath: (v: string) => `${prefix}/${v}.tar.gz` }
 }
 type Env = ReturnType<typeof setup>
 
 const prep = (e: Env, version: string, extra: Partial<PrepareRequest> = {}) =>
-  e.kuroco.preparePlugin({ source: e.source, version, target: T, ...extra })
+  e.kuroco.preparePlugin({ source: e.source, version, target: e.target, ...extra })
 
 function published(dir: string): string[] {
   const root = join(dir, 'packs')
@@ -140,7 +145,7 @@ test('inspectSource returns version metadata only; fetches no archive, runs no c
   const e = setup()
   const av = await e.kuroco.inspectSource(e.source)
   assert.deepEqual(av.map((x) => x.version), ['1.0.0', '2.0.0'])
-  assert.deepEqual(av[1], { version: '2.0.0', target: T, sha256: e.shas['2.0.0'], pluginIds: ['synthetic-alpha', 'synthetic-beta'] })
+  assert.deepEqual(av[1], { version: '2.0.0', target: T, sha256: e.shas['2.0.0'], archive: '2.0.0.tar.gz', pluginIds: ['synthetic-alpha', 'synthetic-beta'] })
   assert.equal(server.count(e.archivePath('1.0.0')) + server.count(e.archivePath('2.0.0')), 0)
   assert.deepEqual(readdirSync(e.dir), [])
   assert.deepEqual(loads(), [])
@@ -176,7 +181,7 @@ test('prepare + listModels + createAgent: catalog info from manifest, separate s
 test('prepare: unknown version / target, malformed request', async () => {
   const e = setup()
   await rejectsWith(prep(e, '9.9.9'), 'unsupported', 'version_not_found')
-  await rejectsWith(e.kuroco.preparePlugin({ source: e.source, version: '2.0.0', target: { os: 'darwin', cpu: 'arm64' } }), 'unsupported', 'version_not_found')
+  await rejectsWith(e.kuroco.preparePlugin({ source: e.source, version: '2.0.0', target: OTHER }), 'unsupported', 'version_not_found')
   await rejectsWith(prep(e, '^2.0.0'), 'unsupported', 'invalid_request')
   await rejectsWith(prep(e, 'latest'), 'unsupported', 'invalid_request')
   await rejectsWith(prep(e, '2.0.0', { expectedDigest: 'abc' }), 'unsupported', 'invalid_request')
@@ -210,7 +215,7 @@ const badArchives: Array<[string, NonNullable<SetupOpt['archive']>, string, stri
   ['manifest not JSON', (_v, en) => en.map((x) => (x.path.endsWith('alpha/manifest.json') ? { path: x.path, data: '{' } : x)), 'contract', 'invalid_manifest'],
   ['missing entrypoint', (_v, en) => en.filter((x) => !x.path.endsWith('alpha/index.mjs')), 'contract', 'entrypoint_missing'],
   ['missing index', (_v, en) => en.filter((x) => x.path !== 'index.json'), 'contract', 'index_missing'],
-  ['pack differs from version list', (v, en) => (v === '2.0.0' ? packEntries('1.0.0') : en), 'contract', 'plugin_ids_mismatch'],
+  ['pack differs from version list', (v, en) => (v === '2.0.0' ? packEntries('1.0.0', T) : en), 'contract', 'plugin_ids_mismatch'],
 ]
 for (const [name, archive, category, code] of badArchives) {
   test(`reject archive: ${name} (nothing published, no code)`, async () => {
@@ -344,6 +349,28 @@ test('start rejects unsupported model / mode / settings / resume before loading 
   // 1件だけ、seq 0 の終端
   const ev = await collect(await a.start(req({ scenario: 'ok' }, { modelId: 'nope' })))
   assert.deepEqual(ev.map((x) => [x.type, x.seq]), [['terminal', 0]])
+})
+
+test('foreign target: prepare / listModels / createAgent work, start is unsupported without loading code', async () => {
+  resetLoads()
+  const host = detectHostTarget()
+  const otherRuntime: Target = { os: host.os, cpu: host.cpu, runtime: host.runtime === 'bun' ? 'node' : 'bun' }
+  for (const target of [OTHER, otherRuntime]) {
+    const e = setup({ target })
+    const p = await prep(e, '2.0.0')
+    assert.deepEqual(p.info.target, target)
+    assert.deepEqual(e.kuroco.listModels(p.ref, 'synthetic-alpha').map((x) => x.id), ['syn-small', 'syn-large'])
+    const a = e.kuroco.createAgent(p.ref, { pluginId: 'synthetic-alpha', hostDeps: deps })
+    const ev = await collect(await a.start(req({ scenario: 'ok' })))
+    expectFailed(ev, 'unsupported', 'target_mismatch')
+    assert.deepEqual(ev.map((x) => [x.type, x.seq]), [['terminal', 0]])
+    assert.equal(published(e.dir).length, 1)
+  }
+  assert.deepEqual(loads(), [])
+  // ホスト自身の対象（runtime・libc を明示）は start できる
+  const same = setup({ target: host })
+  const ok = await collect(await (await agentFor(same)).start(req({ scenario: 'ok' })))
+  assert.equal(last(ok).status, 'completed')
 })
 
 test('probe runs inside start; unavailable is reported as unsupported', async () => {
