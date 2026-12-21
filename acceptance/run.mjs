@@ -16,28 +16,74 @@ const ART_OVERRIDE = process.env.KUROCO_ACCEPT_ART
 // 絶対パスに解決して使う。その場所に残っている古い候補（*.tgz）と結果ファイルだけを先に消す（ほかの file は消さない）。
 const ART = ART_OVERRIDE ? resolve(ART_OVERRIDE) : join(ROOT, 'artifacts')
 // 時限: 子プロセスが終わらない時は止めて失敗にする（ホストの hang を受入の hang にしない）
-const STEP_TIMEOUT_MS = Number(process.env.KUROCO_ACCEPT_STEP_TIMEOUT_MS ?? 300000)
-const HOST_TIMEOUT_MS = Number(process.env.KUROCO_ACCEPT_HOST_TIMEOUT_MS ?? 180000)
+// 数でない値・0 以下・setTimeout の上限（2^31-1 ms）を超える値は拒否する（NaN や大きすぎる値では setTimeout がすぐ発火する）
+const MAX_TIMER_MS = 2147483647
+function msEnv(name, def) {
+  const raw = process.env[name]
+  if (raw === undefined || raw === '') return def
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0 || n > MAX_TIMER_MS) {
+    console.error(`FAILED: ${name} は 0 より大きく ${MAX_TIMER_MS} 以下の数（ms）で指定する（指定された値: ${JSON.stringify(raw)}）`)
+    process.exit(1)
+  }
+  return n
+}
+const STEP_TIMEOUT_MS = msEnv('KUROCO_ACCEPT_STEP_TIMEOUT_MS', 300000)
+const HOST_TIMEOUT_MS = msEnv('KUROCO_ACCEPT_HOST_TIMEOUT_MS', 180000)
+// ホスト（host.mjs）の中の時限。KUROCO_ACCEPT 経由でホストへ渡す
+const HOST_STEP_TIMEOUT_MS = msEnv('KUROCO_ACCEPT_HOST_STEP_TIMEOUT_MS', 10000)
+const HOST_QUIET_MS = msEnv('KUROCO_ACCEPT_QUIET_MS', 2000)
 // 対象は実行中の host の os・cpu。runtime は指定しない（Node と Bun 単体実行ファイルの両方で start できる形）。
 const T = { os: process.platform, cpu: process.arch }
 const PACKS = [['1.0.0', ['synthetic-alpha']], ['2.0.0', ['synthetic-alpha', 'synthetic-beta']]]
 const sha = (b) => createHash('sha256').update(b).digest('hex')
 
+// 子プロセスは別のプロセスグループで動かし、時限切れ・中断・終了の時は子孫ごと止める
+const active = new Set()
+let OUT
+function killTree(c) {
+  if (!c?.pid) return
+  try { process.kill(-c.pid, 'SIGKILL') } catch { try { c.kill('SIGKILL') } catch { /* 既に終わっている */ } }
+}
+// どの経路で終わっても（失敗・時限切れ・中断・例外）、動いている子孫を止めて repo の外の作業場所を消す
+process.on('exit', () => {
+  for (const c of active) killTree(c)
+  if (OUT && process.env.KUROCO_ACCEPT_KEEP !== '1') {
+    try { rmSync(OUT, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch { /* 消せない時は残る */ }
+  }
+})
+// 子は別のプロセスグループなので、端末や親からのシグナルは子へ届かない。ここで受けて、exit の処理で子孫を止める
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(sig, () => { console.error(`中断（${sig}）: 子プロセスを止めて終わる`); process.exit(code) })
+}
+
 function sh(cmd, args, opts = {}) {
   const { timeoutMs = STEP_TIMEOUT_MS, ...rest } = opts
   return new Promise((res) => {
-    const c = spawn(cmd, args, { ...rest, stdio: ['ignore', 'pipe', 'pipe'] })
-    let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; c.kill('SIGKILL') }, timeoutMs)
+    const c = spawn(cmd, args, { ...rest, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
+    active.add(c)
     let out = ''
     let err = ''
+    let settled = false
+    const finish = (code, note = '', timedOut = false) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      killTree(c) // 終わった後に残った子孫があれば止める
+      active.delete(c)
+      res({ code, out, err: err + note, timedOut })
+    }
+    // 時限切れ: 子孫ごと止める。孫が pipe を持ち続けても待たないよう stdout・stderr を閉じ、close を待たずに結果を返す
+    const timer = setTimeout(() => {
+      killTree(c)
+      c.stdout.destroy()
+      c.stderr.destroy()
+      finish(-2, `\ntimeout: ${cmd} が ${timeoutMs} ms で終わらず、子孫ごと止めた`, true)
+    }, timeoutMs)
     c.stdout.on('data', (d) => { out += d })
     c.stderr.on('data', (d) => { err += d })
-    c.on('error', (e) => { clearTimeout(timer); res({ code: -1, out, err: err + String(e), timedOut }) })
-    c.on('close', (code) => {
-      clearTimeout(timer)
-      res({ code: timedOut ? -2 : code, out, err: timedOut ? `${err}\ntimeout: ${cmd} が ${timeoutMs} ms で終わらず、止めた` : err, timedOut })
-    })
+    c.on('error', (e) => finish(-1, String(e)))
+    c.on('close', (code) => finish(code))
   })
 }
 async function must(what, cmd, args, opts) {
@@ -50,11 +96,20 @@ async function must(what, cmd, args, opts) {
 }
 
 // 1. 候補アーカイブ
+const RESULT_NAME = 'acceptance-result.json'
+const fail = (msg) => { console.error(`FAILED: ${msg}`); process.exit(1) }
 if (!ART_OVERRIDE) rmSync(ART, { recursive: true, force: true })
-else if (existsSync(ART)) for (const n of readdirSync(ART)) if (n.endsWith('.tgz') || n === 'acceptance-result.json') rmSync(join(ART, n), { force: true })
+else if (existsSync(ART)) {
+  if (!statSync(ART).isDirectory()) fail(`KUROCO_ACCEPT_ART（${ART}）がディレクトリではない`)
+  // 消すのは通常の file だけ。同じ名前のディレクトリなどは消さず、候補としても数えない
+  for (const d of readdirSync(ART, { withFileTypes: true })) {
+    if (d.name === RESULT_NAME && !d.isFile()) fail(`${join(ART, RESULT_NAME)} が通常の file ではない（結果を書けない）`)
+    if (d.isFile() && (d.name.endsWith('.tgz') || d.name === RESULT_NAME)) rmSync(join(ART, d.name), { force: true })
+  }
+}
 mkdirSync(ART, { recursive: true })
 await must('npm pack', 'npm', ['pack', '-w', '@kuroco/contract', '-w', '@kuroco/runtime', '--pack-destination', ART], { cwd: ROOT })
-const tgzNames = readdirSync(ART).filter((n) => n.endsWith('.tgz')).sort()
+const tgzNames = readdirSync(ART, { withFileTypes: true }).filter((d) => d.isFile() && d.name.endsWith('.tgz')).map((d) => d.name).sort()
 if (tgzNames.length !== 2) { console.error(`expected 2 tgz, got ${tgzNames.join(', ')}`); process.exit(1) }
 const archives = tgzNames.map((name) => {
   const buf = readFileSync(join(ART, name))
@@ -65,7 +120,7 @@ const sourceSha = await must('git rev-parse', 'git', ['rev-parse', 'HEAD'], { cw
 const dirty = (await must('git status', 'git', ['status', '--porcelain'], { cwd: ROOT })) !== ''
 
 // 2. repo の外の作業場所
-const OUT = realpathSync(mkdtempSync(join(tmpdir(), 'kuroco-accept-')))
+OUT = realpathSync(mkdtempSync(join(tmpdir(), 'kuroco-accept-')))
 const rel = relative(ROOT, OUT)
 if (!rel.startsWith('..') && !isAbsolute(rel)) { console.error('work dir must be outside the repo'); process.exit(1) }
 const HOST = join(OUT, 'host')
@@ -84,7 +139,10 @@ if (process.env.KUROCO_ACCEPT_RUNTIME_INDEX) {
   if (!existsSync(installed)) { console.error(`FAILED: runtime の写しに ${installed} が無い`); process.exit(1) }
   const buf = readFileSync(process.env.KUROCO_ACCEPT_RUNTIME_INDEX)
   writeFileSync(installed, buf)
-  runtimeIndexOverride = { sha256: sha(buf), bytes: buf.length }
+  // 記録するのは、書き込んだ後に写しから読み戻した中身の sha
+  const back = readFileSync(installed)
+  if (sha(back) !== sha(buf)) { console.error(`FAILED: ${installed} を読み戻した中身が、差し替えに使った file と違う`); process.exit(1) }
+  runtimeIndexOverride = { sha256: sha(back), bytes: back.length }
 }
 
 // 3. 試験用 HTTPS と合成パック2版
@@ -185,7 +243,7 @@ const foreignCfg = { versionListUrl: `${server.origin}/acc/foreign.json`, versio
 
 async function runHost(label, cmd, args, cwd, storeDir) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg }) } })
+  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)

@@ -16,7 +16,15 @@ import { fileURLToPath } from 'node:url'
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
 const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
 const LABELS = ['node', 'bun-standalone']
-const RUN_TIMEOUT_MS = Number(process.env.KUROCO_MUTATION_RUN_TIMEOUT_MS ?? 600000)
+const RUN_TIMEOUT_RAW = process.env.KUROCO_MUTATION_RUN_TIMEOUT_MS
+const RUN_TIMEOUT_MS = RUN_TIMEOUT_RAW === undefined || RUN_TIMEOUT_RAW === '' ? 600000 : Number(RUN_TIMEOUT_RAW)
+// 数でない値・0 以下・setTimeout の上限を超える値は拒否する（NaN では setTimeout がすぐ発火する）
+if (!Number.isFinite(RUN_TIMEOUT_MS) || RUN_TIMEOUT_MS <= 0 || RUN_TIMEOUT_MS > 2147483647) {
+  console.error(`FAILED: KUROCO_MUTATION_RUN_TIMEOUT_MS は 0 より大きく 2147483647 以下の数（ms）で指定する（指定された値: ${JSON.stringify(RUN_TIMEOUT_RAW)}）`)
+  process.exit(1)
+}
+// 受入に SIGTERM を送ってから、残りを子孫ごと SIGKILL するまでの猶予
+const GRACE_MS = 5000
 const sha = (s) => createHash('sha256').update(s).digest('hex')
 
 const MUTATIONS = [
@@ -53,16 +61,27 @@ function killTree(c) {
   if (!c?.pid) return
   try { process.kill(-c.pid, 'SIGKILL') } catch { try { c.kill('SIGKILL') } catch { /* 既に終わっている */ } }
 }
+// 受入（run.mjs）は自分の子を別のプロセスグループで動かすので、受入のグループを SIGKILL するだけでは孫が残る。
+// 先に SIGTERM を送って受入自身に子孫を止めさせ、終わるか猶予が過ぎたら、残りをグループごと止める
+function stopAcceptance(c) {
+  if (!c?.pid || c.exitCode !== null || c.signalCode !== null) { killTree(c); return Promise.resolve() }
+  return new Promise((ok) => {
+    const finish = () => { clearTimeout(t); killTree(c); ok() }
+    const t = setTimeout(finish, GRACE_MS)
+    c.once('exit', finish)
+    try { c.kill('SIGTERM') } catch { finish() }
+  })
+}
 function removeTmp() {
   try { rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch { /* 下の existsSync で不合格にする */ }
   return !existsSync(TMP)
 }
 let interrupted = false
 for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
-  process.on(sig, () => {
+  process.on(sig, async () => {
     if (interrupted) return
     interrupted = true
-    killTree(current)
+    await stopAcceptance(current)
     const removed = removeTmp()
     console.error(`中断（${sig}）: 受入のプロセスを止めた。一時ディレクトリの削除: ${removed ? 'ok' : 'FAIL'}`)
     process.exit(code)
@@ -71,6 +90,8 @@ for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) 
 
 // mutatedIndex を渡すと、受入が入れた runtime の写しの index.js をそのファイルで差し替えて実行する
 function runAcceptance(mutatedIndex) {
+  // 中断の処理が始まった後は、新しい受入を始めない
+  if (interrupted) return new Promise(() => {})
   return new Promise((res) => {
     const art = mkdtempSync(join(TMP, 'art-'))
     const env = { ...process.env, KUROCO_ACCEPT_ART: art, TMPDIR: CHILD_TMP, TMP: CHILD_TMP, TEMP: CHILD_TMP }
@@ -84,8 +105,20 @@ function runAcceptance(mutatedIndex) {
     let timedOut = false
     c.stdout.on('data', (d) => { out = (out + d).slice(-1500) })
     c.stderr.on('data', (d) => { err = (err + d).slice(-1500) })
-    const timer = setTimeout(() => { timedOut = true; killTree(c) }, RUN_TIMEOUT_MS)
+    let settled = false
+    // 時限切れ: 受入に子孫を止めさせてから残りを止める。pipe が残っても待たないよう stdout・stderr を閉じて結果を返す
+    const timer = setTimeout(() => {
+      timedOut = true
+      void stopAcceptance(c).then(() => {
+        c.stdout.destroy()
+        c.stderr.destroy()
+        done(-2, `\ntimeout: 受入が ${RUN_TIMEOUT_MS} ms で終わらず、子孫ごと止めた`)
+      })
+    }, RUN_TIMEOUT_MS)
     const done = (exit, note = '') => {
+      // 中断の処理中は結果を返さない（次の変異へ進ませない）
+      if (settled || interrupted) return
+      settled = true
       clearTimeout(timer)
       killTree(c) // 受入が終わった後に残った子孫があれば止める
       current = undefined

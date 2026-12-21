@@ -29,7 +29,11 @@ function check(name, ok, detail) {
 }
 const loads = () => [...(globalThis.__kurocoLoads ??= [])]
 // 時限: start とイベントの読み切りが終わらない時は、hang せずに例外にして検査の不合格にする
-const STEP_MS = Number(cfg.stepTimeoutMs ?? 10000)
+// 数でない値・0 以下・setTimeout の上限を超える値は既定に戻す（NaN では setTimeout がすぐ発火する）
+const ms = (v, def) => { const n = Number(v); return v !== null && v !== undefined && v !== '' && Number.isFinite(n) && n > 0 && n <= 2147483647 ? n : def }
+const STEP_MS = ms(cfg.stepTimeoutMs, 10000)
+// 「まだ待機中」を確かめる窓。別の依頼の interrupt が遅れて巻き込む場合を拾える長さにする（根拠は acceptance/README.md）
+const PENDING_MS = ms(cfg.pendingWindowMs, 500)
 const within = (p, what, ms = STEP_MS) => {
   let t
   const limit = new Promise((_, no) => { t = setTimeout(() => no(new Error(`timeout: ${what} did not settle within ${ms} ms`)), ms) })
@@ -48,7 +52,7 @@ const req = (requestId, input, extra = {}) => ({ requestId, mode: 'chat', modelI
 const hostDeps = { log: () => {} }
 // 非同期に始まった import が入口を評価し終えるのを待つ（同期の直後では、差し込まれた import を検知できない）
 // 固定の待ちではなく、ロードの記録が呼び出し時点から増えるまで上限つきで見張る。増えたらすぐ戻り、増えなければ上限まで待つ
-const QUIET_MS = Number(cfg.quietMs ?? 2000)
+const QUIET_MS = ms(cfg.quietMs, 2000)
 const settle = async () => {
   const base = loads().length
   const end = Date.now() + QUIET_MS
@@ -117,31 +121,36 @@ try {
   ])
   const wDone = collect(rw)
   const [ea, eb] = await Promise.all([collect(ra), collect(rb)])
-  const pending = await Promise.race([wDone.then(() => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), 30))])
+  const pending = await Promise.race([wDone.then(() => 'done', () => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), PENDING_MS))])
   check('isolation: concurrent requests on one module keep ids and output apart',
     texts(ea).join() === 'only-a' && texts(eb).join() === 'only-b' && seqOk(ea, 'iso-a') && seqOk(eb, 'iso-b') && pending === 'pending' && loads().length === 3,
     { a: texts(ea), b: texts(eb), waiting: pending, loads: loads() })
-  await rw.interrupt(); await rw.interrupt()
+  await within(rw.interrupt(), 'interrupt iso-w'); await within(rw.interrupt(), 'interrupt iso-w again')
   const ew = await wDone
-  await rw.close(); await rw.close(); await ra.close(); await ra.close()
+  await within(rw.close(), 'close iso-w'); await within(rw.close(), 'close iso-w again')
+  await within(ra.close(), 'close iso-a'); await within(ra.close(), 'close iso-a again')
   check('interrupt: only the waiting request is cancelled, exactly one terminal; interrupt/close repeat safely',
     term(ew)?.status === 'cancelled' && seqOk(ew, 'iso-w') && term(ea)?.status === 'completed' && term(eb)?.status === 'completed',
     { w: term(ew), a: term(ea)?.status, b: term(eb)?.status })
 
   const rc = await start(a2, req('acc-close', { scenario: 'wait' }))
   const cDone = collect(rc)
-  await rc.close(); await rc.close()
+  await within(rc.close(), 'close acc-close'); await within(rc.close(), 'close acc-close again')
   const ec = await cDone
   check('close: releases a waiting run with one cancelled terminal', term(ec)?.status === 'cancelled', { terminal: term(ec) })
 
   // v1 の依頼が実行中のまま、別の依頼で v2 を使える（1 プロセスで 2 版が同時に動き、互いを置き換えない）。
   // どの手順にも時限があり、版を跨いだ直列化やブロックが起きた時は hang せずに不合格になる
   const loadsBeforeMix = loads().length
-  const stillPending = (p) => Promise.race([p.then(() => 'done', () => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), 30))])
+  const stillPending = (p) => Promise.race([p.then(() => 'done', () => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), PENDING_MS))])
+  // 始めた待機依頼の控え。途中で例外が出ても、最後に必ず close して読み切る
+  const opened = []
   const completedWith = (evs, id, mark) => (texts(evs)[0] ?? '').includes(mark) && term(evs)?.status === 'completed' && seqOk(evs, id)
   // 待機する依頼を始めて最初のイベントまで読む。残りは rest で読み切る
   const openWaiting = async (agent, requestId) => {
     const run = await start(agent, req(requestId, { scenario: 'wait' }))
+    const w = { run, first: undefined, rest: Promise.resolve([]) }
+    opened.push(w)
     const it = run.events[Symbol.asyncIterator]()
     const first = await within(it.next(), `first event of ${requestId}`)
     const rest = (async () => {
@@ -149,7 +158,11 @@ try {
       if (first.done) return out
       for (;;) { const n = await it.next(); if (n.done) return out; out.push(n.value) }
     })()
-    return { run, first, rest }
+    // 誰も待っていない間に rest が reject しても unhandled rejection にしない（後で await した側には同じ例外が届く）
+    rest.catch(() => {})
+    w.first = first
+    w.rest = rest
+    return w
   }
   let mixError
   try {
@@ -188,7 +201,7 @@ try {
     const e2w = await within(w2.rest, 'events of mix-v2-wait after interrupt')
     await within(w2.run.close(), 'close mix-v2-wait')
     check('concurrent versions: the waiting v2 request ends only with its own single cancelled terminal',
-      term(e2w)?.status === 'cancelled' && seqOk(e2w, 'mix-v2-wait') && loads().length === loadsBeforeMix,
+      texts(e2w).join() === 'waiting' && term(e2w)?.status === 'cancelled' && seqOk(e2w, 'mix-v2-wait') && loads().length === loadsBeforeMix,
       { text: texts(e2w), terminal: term(e2w), loads: loads() })
 
     // v1 と v2 で同じ requestId を同時に使っても、イベントが混ざらない
@@ -203,8 +216,34 @@ try {
         && term(es1)?.status === 'completed' && term(es2)?.status === 'completed' && seqOk(es1, 'mix-same-id') && seqOk(es2, 'mix-same-id')
         && es1.length === e1m.length && es2.length === e2m.length,
       { v1: texts(es1), v2: texts(es2), v1Terminal: term(es1), v2Terminal: term(es2), counts: [es1.length, e1m.length, es2.length, e2m.length] })
+
+    // 待機中の同じ requestId を v1 と v2 で同時に使い、v1 だけを interrupt しても v2 は巻き込まれない
+    const x1 = await openWaiting(a1, 'mix-same-wait')
+    const x2 = await openWaiting(a2, 'mix-same-wait')
+    const t0 = Date.now()
+    await within(x1.run.interrupt(), 'interrupt mix-same-wait on v1')
+    const ex1 = await within(x1.rest, 'events of mix-same-wait on v1 after interrupt')
+    const cancelMs = Date.now() - t0
+    await within(x1.run.close(), 'close mix-same-wait on v1')
+    const x2Still = await stillPending(x2.rest)
+    check('concurrent versions: with the same waiting requestId on v1 and v2, interrupting v1 cancels only v1',
+      texts(ex1).join() === 'waiting' && term(ex1)?.status === 'cancelled' && seqOk(ex1, 'mix-same-wait')
+        && x2.first.value?.requestId === 'mix-same-wait' && x2.first.value?.type === 'output' && x2Still === 'pending' && loads().length === loadsBeforeMix,
+      { v1Text: texts(ex1), v1Terminal: term(ex1), v2First: x2.first.value, v2Waiting: x2Still, interruptToTerminalMs: cancelMs, pendingWindowMs: PENDING_MS })
+    await within(x2.run.interrupt(), 'interrupt mix-same-wait on v2')
+    const ex2 = await within(x2.rest, 'events of mix-same-wait on v2 after interrupt')
+    await within(x2.run.close(), 'close mix-same-wait on v2')
+    check('concurrent versions: the v2 request with the same requestId then ends with its own single cancelled terminal',
+      texts(ex2).join() === 'waiting' && term(ex2)?.status === 'cancelled' && seqOk(ex2, 'mix-same-wait') && loads().length === loadsBeforeMix,
+      { text: texts(ex2), terminal: term(ex2), loads: loads() })
   } catch (e) {
     mixError = e instanceof Error ? e.message : String(e)
+  } finally {
+    // 例外で抜けた時も、始めた待機依頼を閉じて読み切る（時限つき。ここでの失敗は上の mixError で既に不合格になっている）
+    for (const w of opened) {
+      await within(Promise.resolve().then(() => w.run.close()), 'close of a waiting request').catch(() => {})
+      await within(Promise.resolve(w.rest), 'events of a waiting request').catch(() => {})
+    }
   }
   check('concurrent versions: every step settled within the time limit (no hang, no unexpected error)', mixError === undefined, { error: mixError })
 
