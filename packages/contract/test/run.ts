@@ -5,7 +5,8 @@ import { FIXTURES, collect, listJson, loadPlugin, noopDeps, readJson } from './u
 import {
   CONTRACT_VERSION, FAILURE_CATEGORIES, KurocoError, RUN_STATES, assertContractVersion, canTransition, checkEventSequence,
   resolveSettings, validateAgentInstanceShape, validateAgentPluginShape, validateEvent, validateManifest, validatePackIndex,
-  validateRunHandleShape, validateVersionList, type AgentInstance, type Validation, type PluginManifest, type HostDeps,
+  validateRunHandleShape, validateVersionList, pluginInfoFromManifest, type AgentInstance, type Validation, type PluginManifest,
+  type HostDeps, type Kuroco, type ModelInfo, type PreparedInfo,
 } from '../src/index.js'
 
 interface InvalidFixture { description: string; expect: string[]; input?: unknown; inputJson?: string }
@@ -236,6 +237,26 @@ test('manifest model ids are what the adapter accepts (v2 adds a model)', () => 
   const ids = (m: PluginManifest) => m.models.map((x) => x.id)
   assert.deepEqual(ids(m1.value), ['syn-small'])
   assert.deepEqual(ids(m2.value), ['syn-small', 'syn-large'])
+})
+
+test('host info: derived from manifest, serializable, no load-only fields', () => {
+  const m = validateManifest(readJson('packs/v2.0.0/plugins/alpha/manifest.json'))
+  assert.ok(m.ok); if (!m.ok) return
+  const info = pluginInfoFromManifest(m.value)
+  assert.deepEqual(Object.keys(info).sort(), ['capabilities', 'contractVersion', 'models', 'pluginId', 'settings', 'targets', 'version'])
+  assert.deepEqual(JSON.parse(JSON.stringify(info)), info)
+  const models: ModelInfo[] = info.models
+  assert.deepEqual(models, [{ id: 'syn-small', displayName: 'Synthetic Small', default: true }, { id: 'syn-large', displayName: 'Synthetic Large' }])
+  // 複製であること（info を書き換えても manifest は変わらない）
+  info.models.pop(); info.capabilities.modes.pop()
+  assert.equal(m.value.models.length, 2)
+  assert.equal(m.value.capabilities.modes.length, 2)
+  // 型の形（コンパイル時の確認。実行しない）
+  const _shape = async (k: Kuroco): Promise<[PreparedInfo, ModelInfo[]]> => {
+    const p = await k.preparePlugin({ source: { versionListUrl: 'https://dist.example.invalid/v.json' }, version: '2.0.0', target: { os: 'linux', cpu: 'x64' } })
+    return [p.info, k.listModels(p.ref, 'synthetic-alpha')]
+  }
+  void _shape
 })
 
 const failed = await runAll()

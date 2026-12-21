@@ -27,3 +27,4 @@ npm run test:bun   # PATH に bun が必要
 - パスは `[A-Za-z0-9._/-]` のみ許可（%・?・#・空白・制御文字・`:`・`\` を拒否）。basename が拡張子だけのものも拒否
 - settings キーは `[A-Za-z][A-Za-z0-9_]{0,63}`（`__proto__` を拒否）
 - models は既定が 0 件でも可、2 件以上は不可（仕様に明記なし。要確認）
+- ホスト公開APIの型（`src/host.ts`）: `PreparedInfo = { source, version, target, sha256, plugins: PluginInfo[] }`、`PluginInfo = { pluginId, version, contractVersion, capabilities, targets, models, settings }`、`listModels` は `ModelInfo[]`（= `{ id, displayName, default? }`）。取得元は `{ versionListUrl }`。型付き設定は `start` の依頼（`StartRequest.settings`）で渡す
