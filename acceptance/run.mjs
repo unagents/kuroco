@@ -3,7 +3,7 @@
 // 試験用 HTTPS から取得し、ストアも repo の外に置く。先に `npm run build` が要る。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,7 +11,9 @@ import { gzipSync } from 'node:zlib'
 import { makeTar, packEntries, startServer } from '../packages/runtime/dist/test/util.js'
 
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
-const ART = join(ROOT, 'artifacts')
+// KUROCO_ACCEPT_ART: 出力先を変える（変異確認が既定の artifacts/ を上書きしないために使う）。指定した時は、その場所の既存の中身を消さない。
+const ART_OVERRIDE = process.env.KUROCO_ACCEPT_ART
+const ART = ART_OVERRIDE ? ART_OVERRIDE : join(ROOT, 'artifacts')
 // 対象は実行中の host の os・cpu。runtime は指定しない（Node と Bun 単体実行ファイルの両方で start できる形）。
 const T = { os: process.platform, cpu: process.arch }
 const PACKS = [['1.0.0', ['synthetic-alpha']], ['2.0.0', ['synthetic-alpha', 'synthetic-beta']]]
@@ -38,7 +40,7 @@ async function must(what, cmd, args, opts) {
 }
 
 // 1. 候補アーカイブ
-rmSync(ART, { recursive: true, force: true })
+if (!ART_OVERRIDE) rmSync(ART, { recursive: true, force: true })
 mkdirSync(ART, { recursive: true })
 await must('npm pack', 'npm', ['pack', '-w', '@kuroco/contract', '-w', '@kuroco/runtime', '--pack-destination', ART], { cwd: ROOT })
 const tgzNames = readdirSync(ART).filter((n) => n.endsWith('.tgz')).sort()
@@ -63,6 +65,16 @@ writeFileSync(join(HOST, 'package.json'), JSON.stringify({ name: 'kuroco-accepta
 await must('npm install (candidate tgz only, offline)', 'npm',
   ['install', '--offline', '--no-audit', '--no-fund', '--no-package-lock', ...tgzNames.map((n) => join(ART, n))], { cwd: HOST })
 copyFileSync(join(ROOT, 'acceptance', 'host.mjs'), join(HOST, 'host.mjs'))
+// KUROCO_ACCEPT_RUNTIME_INDEX: 変異確認用。repo の外へ入れた runtime の写し（HOST の node_modules）の index.js だけを、
+// 指定したファイルの中身で差し替える。repo の build 出力と候補アーカイブは変えない。結果ファイルに差し替えた事を記録する。
+let runtimeIndexOverride
+if (process.env.KUROCO_ACCEPT_RUNTIME_INDEX) {
+  const installed = join(HOST, 'node_modules', '@kuroco', 'runtime', 'dist', 'src', 'index.js')
+  if (!existsSync(installed)) { console.error(`FAILED: runtime の写しに ${installed} が無い`); process.exit(1) }
+  const buf = readFileSync(process.env.KUROCO_ACCEPT_RUNTIME_INDEX)
+  writeFileSync(installed, buf)
+  runtimeIndexOverride = { sha256: sha(buf), bytes: buf.length }
+}
 
 // 3. 試験用 HTTPS と合成パック2版
 const server = await startServer()
@@ -205,6 +217,7 @@ const result = {
   workDirOutsideRepo: true,
   shapes: shapesCfg.cases,
   foreign: foreignCfg,
+  ...(runtimeIndexOverride ? { runtimeIndexOverride } : {}),
   runs,
 }
 writeFileSync(join(ART, 'acceptance-result.json'), `${JSON.stringify(result, null, 2)}\n`)
@@ -220,7 +233,7 @@ for (const r of runs) {
   for (const x of r.records) console.log(`  note ${x.record} ${JSON.stringify(x.detail)}`)
   if (r.exit !== 0 && r.stderr) console.log(`  stderr: ${r.stderr}`)
 }
-console.log(`\nresult: ${ok ? 'PASS' : 'FAIL'} -> artifacts/acceptance-result.json`)
+console.log(`\nresult: ${ok ? 'PASS' : 'FAIL'} -> ${ART_OVERRIDE ? join(ART, 'acceptance-result.json') : 'artifacts/acceptance-result.json'}`)
 if (process.env.KUROCO_ACCEPT_KEEP === '1') console.log(`kept: ${OUT}`)
 else rmSync(OUT, { recursive: true, force: true })
 process.exit(ok ? 0 : 1)

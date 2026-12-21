@@ -38,6 +38,8 @@ const seqOk = (evs, id) => evs.every((e, i) => e.requestId === id && e.seq === i
 const errOf = async (p) => { try { await p; return 'no error' } catch (e) { return `${e?.category}/${e?.code}` } }
 const req = (requestId, input, extra = {}) => ({ requestId, mode: 'chat', modelId: 'syn-small', input, ...extra })
 const hostDeps = { log: () => {} }
+// 非同期に始まった import が入口を評価し終えるのを待つ（同期の直後では、差し込まれた import を検知できない）
+const settle = () => new Promise((ok) => setTimeout(ok, 100))
 
 try {
   const kuroco = createKuroco({
@@ -65,6 +67,7 @@ try {
 
   const m1 = kuroco.listModels(p1.ref, 'synthetic-alpha')
   const m2 = kuroco.listModels(p2.ref, 'synthetic-alpha')
+  await settle()
   check('listModels: per-version models from manifest, no plugin code',
     m1.map((x) => x.id).join() === 'syn-small' && m2.map((x) => x.id).join() === 'syn-small,syn-large' && loads().length === 0,
     { v1: m1, v2: m2, loads: loads() })
@@ -72,6 +75,7 @@ try {
   const a2 = kuroco.createAgent(p2.ref, { pluginId: 'synthetic-alpha', hostDeps })
   const a1 = kuroco.createAgent(p1.ref, { pluginId: 'synthetic-alpha', hostDeps })
   const b2 = kuroco.createAgent(p2.ref, { pluginId: 'synthetic-beta', hostDeps })
+  await settle()
   check('createAgent: no plugin code', loads().length === 0, { loads: loads() })
 
   const ev2 = await collect(await a2.start(req('acc-v2', { scenario: 'ok' })))
@@ -115,6 +119,34 @@ try {
   await rc.close(); await rc.close()
   const ec = await cDone
   check('close: releases a waiting run with one cancelled terminal', term(ec)?.status === 'cancelled', { terminal: term(ec) })
+
+  // v1 の依頼が実行中のまま、別の依頼で v2 を使える（1 プロセスで 2 版が同時に動き、互いを置き換えない）
+  const loadsBeforeMix = loads().length
+  const r1w = await a1.start(req('mix-v1-wait', { scenario: 'wait' }))
+  const it1 = r1w.events[Symbol.asyncIterator]()
+  const first1 = await it1.next()
+  const w1Done = (async () => {
+    const out = first1.done ? [] : [first1.value]
+    if (first1.done) return out
+    for (;;) { const n = await it1.next(); if (n.done) return out; out.push(n.value) }
+  })()
+  const e2m = await collect(await a2.start(req('mix-v2', { scenario: 'ok' })))
+  const e2b = await collect(await b2.start(req('mix-v2-beta', { scenario: 'echo', text: 'beta-while-v1-runs' })))
+  const e1m = await collect(await a1.start(req('mix-v1', { scenario: 'ok' })))
+  const v1Still = await Promise.race([w1Done.then(() => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), 30))])
+  check('concurrent versions: while a v1 request is running, other requests use v2 (and v1) without reload or replacement',
+    first1.value?.type === 'output' && first1.value?.text === 'waiting'
+      && (texts(e2m)[0] ?? '').includes('synthetic-alpha@2.0.0') && term(e2m)?.status === 'completed' && seqOk(e2m, 'mix-v2')
+      && texts(e2b).join() === 'beta-while-v1-runs' && term(e2b)?.status === 'completed' && seqOk(e2b, 'mix-v2-beta')
+      && (texts(e1m)[0] ?? '').includes('synthetic-alpha@1.0.0') && term(e1m)?.status === 'completed' && seqOk(e1m, 'mix-v1')
+      && v1Still === 'pending' && loads().length === loadsBeforeMix,
+    { v1First: first1.value, v2: texts(e2m), v2beta: texts(e2b), v1: texts(e1m), v1Waiting: v1Still, loadsBefore: loadsBeforeMix, loads: loads() })
+  await r1w.interrupt()
+  const e1w = await w1Done
+  await r1w.close()
+  check('concurrent versions: the running v1 request then ends with its own single cancelled terminal',
+    texts(e1w).join() === 'waiting' && term(e1w)?.status === 'cancelled' && seqOk(e1w, 'mix-v1-wait') && loads().length === loadsBeforeMix,
+    { text: texts(e1w), terminal: term(e1w), loads: loads() })
 
   const eu = await collect(await a2.start(req('acc-model', { scenario: 'ok' }, { modelId: 'no-such-model' })))
   check('start: unknown model is a failed terminal, no substitution',
