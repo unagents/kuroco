@@ -26,6 +26,7 @@ npm run test:bun   # PATH に bun が必要
 - モードの id は自由な文字列。契約は語彙を固定しない。`start` は `mode` の完全一致だけを受け、別モードへ代替しない
 
 ## 仕様が名前・値を定めていない箇所（本実装での選択）
+- `inspectSource` の `AvailableVersion.archive` は、版一覧 JSON の `archive` をそのまま返す（相対参照は相対のまま）。取得は従来どおり source・版・対象・`expectedDigest` で行い、この値を入力にしない。userinfo（`user:pass@`）を含む参照は版一覧の検査で不正（fixture: `invalid/version-list/credentials-in-url.json`・`url-empty-credentials.json`）
 スキーマ確定後の変更は、親 Issue #1 へ影響を記録すること。
 - ターゲットの値域: os は `process.platform` の値（aix|android|darwin|freebsd|linux|openbsd|sunos|win32）、cpu は `process.arch` の値（arm|arm64|ia32|loong64|mips|mipsel|ppc64|riscv64|s390x|x64）、libc=glibc|musl、runtime=node|bun（libc・runtime は省略 = 不問）。型と実行時検査の両方で固定
 - capabilities = `{ modes: [{id, send}], resume }`、設定の型 = string|number|boolean
