@@ -54,6 +54,13 @@ c-inpack 3 形の依存（どれも `"type": "module"`、置き場は `plugins/s
 - c-inpack は上の環境では解決されたが、合否にしていない。exports だけ・main だけの形は Bun 単体実行ファイルでは解決されなかった（`Cannot find package`）。作者向けの条件は a か b の形で、bare import は `node:` 組み込みだけにする（`packages/contract/README.md`「プラグイン作者向けの条件」）
 - native addon はパック内に置き、相対パスで読む。受入に native addon を含む合成パックは無く、この形は未検証
 
+## 版の同時利用
+同じプロセスで v1.0.0 と v2.0.0 を準備し、v1 の依頼が実行中（`waiting` を出して待っている）のまま、別の依頼で v2 の `synthetic-alpha`・`synthetic-beta` と v1 の別依頼を完了できる事を合否にしている。その間に再ロードも置き換えも起きず、実行中だった v1 の依頼は自分の `cancelled` 終端 1 件で終わる。
+
+## 変異確認
+`npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。受入の出力先は環境変数 `KUROCO_ACCEPT_ART` で一時ディレクトリに変え、`artifacts/` は書き換えない。終わりに build 出力を元へ戻す。
+`listModels` と `createAgent` は同期なので、受入のホストはその検査の前に 100 ms 待ち、非同期に始まった import も検知する。
+
 ## プラグインに課す口
 - 入口の既定 export は `AgentPlugin`: `create(deps)` → `{ probe, start }`
 - `start` が返す run は `events` / `send?` / `interrupt` / `close` を持つ。終端イベントはちょうど 1 回、`seq` は 0 起点の連番

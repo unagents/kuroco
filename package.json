@@ -9,7 +9,8 @@
     "build": "npm run build -w @kuroco/contract && npm run build -w @kuroco/runtime",
     "test:node": "npm run test:node -w @kuroco/contract && npm run test:node -w @kuroco/runtime",
     "test:bun": "npm run test:bun -w @kuroco/contract && npm run test:bun -w @kuroco/runtime",
-    "acceptance": "npm run build && node acceptance/run.mjs"
+    "acceptance": "npm run build && node acceptance/run.mjs",
+    "acceptance:mutation": "npm run build && node acceptance/mutation.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
