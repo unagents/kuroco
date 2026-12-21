@@ -57,18 +57,24 @@ c-inpack 3 形の依存（どれも `"type": "module"`、置き場は `plugins/s
 
 ## 版の同時利用
 同じプロセスで v1.0.0 と v2.0.0 を準備し、v1 の依頼が実行中（`waiting` を出して待っている）のまま、別の依頼で v2 の `synthetic-alpha`・`synthetic-beta` と v1 の別依頼を完了できる事を合否にしている。その間に再ロードも置き換えも起きず、実行中だった v1 の依頼は自分の `cancelled` 終端 1 件で終わる。
+さらに、v2 の待機中の依頼を生かしたまま v1 の依頼を interrupt しても v2 の依頼が待機を続け、v2 の別依頼も完了できる事、v1 と v2 で同じ `requestId` を同時に使ってもイベントが混ざらない事を合否にしている。
+
+## 時限と出力先
+- ホスト（`host.mjs`）の `start`・イベントの読み切り・interrupt・close には時限（既定 10 秒）があり、終わらない時は hang せずに検査の不合格になる。版の同時利用の手順がどれか 1 つでも時限を超えるか例外になると、`concurrent versions: every step settled within the time limit` が不合格になる
+- `run.mjs` が起動する子プロセスにも時限がある。既定は各手順 300 秒（`KUROCO_ACCEPT_STEP_TIMEOUT_MS`）、ホストの実行 180 秒（`KUROCO_ACCEPT_HOST_TIMEOUT_MS`）。超えた時は止めて失敗にし、結果ファイルの `runs[].timedOut` が `true` になる
+- 出力先は環境変数 `KUROCO_ACCEPT_ART` で変えられる。相対パスは実行時の cwd から絶対パスに解決する。指定した場所では、残っている `*.tgz` と `acceptance-result.json` だけを先に消し、ほかの file は消さない（既定の `artifacts/` は丸ごと作り直す）
 
 ## 変異確認
-`npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。build 出力（`packages/runtime/dist`）は読むだけで書き換えない。差し込んだ `index.js` は一時ディレクトリに作り、受入が repo の外へ入れた runtime の写し（一時ディレクトリの `node_modules/@kuroco/runtime`）だけを環境変数 `KUROCO_ACCEPT_RUNTIME_INDEX` で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られ、変異なしの時と SHA-256 が同じ事、受入が実際にその写しを読んだ事（結果ファイルの `runtimeIndexOverride`）も検査する。受入の出力先は環境変数 `KUROCO_ACCEPT_ART` で一時ディレクトリに変え、`artifacts/` は書き換えない。一時ディレクトリは終わりに消す。
-`listModels` と `createAgent` は同期なので、受入のホストはその検査の前に 100 ms 待ち、非同期に始まった import も検知する。
+`npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。build 出力（`packages/runtime/dist`）は読むだけで書き換えない。差し込んだ `index.js` は一時ディレクトリに作り、受入が repo の外へ入れた runtime の写し（一時ディレクトリの `node_modules/@kuroco/runtime`）だけを環境変数 `KUROCO_ACCEPT_RUNTIME_INDEX` で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られ、変異なしの時と SHA-256 が同じ事、受入が写しをその中身で差し替えたという記録（結果ファイルの `runtimeIndexOverride`）も検査する。この記録は「差し替えた」事までで、ホストがその写しを読んだ事は、該当の検査が落ちる事で確かめる。受入の出力先（`KUROCO_ACCEPT_ART`）と、受入が使う一時ディレクトリ（`TMPDIR`）は、この確認の一時ディレクトリの中にし、`artifacts/` は書き換えない。受入は別のプロセスグループで動かし、時限切れ（既定 600 秒、`KUROCO_MUTATION_RUN_TIMEOUT_MS`）・SIGINT・SIGTERM・SIGHUP の時は子孫ごと止める。一時ディレクトリは終わりにも中断の時にも消し、実際に存在しない事を確かめる。
+`listModels` と `createAgent` は同期なので、受入のホストはその検査の前に、ロードの記録が増えるまで上限つき（既定 2 秒）で見張り、非同期に始まった import も検知する。
 
-結果（darwin / arm64、Node 24.16.0、Bun 1.3.13 単体実行ファイル。linux / arm64 の docker、Node 24.24.0 でも同じ件数）。変異なしでは Node・Bun 単体とも 32/32。
+結果（darwin / arm64、Node 24.16.0、Bun 1.3.13 単体実行ファイル）。変異なしでは Node・Bun 単体とも 40/40。
 
 | 差し込んだ場所 | 落ちる事を求める検査 | Node で落ちた項目 | Bun 単体で落ちた項目 |
 |---|---|---|---|
-| `preparePlugin` | `preparePlugin: 2 versions prepared, digests match, no plugin code` | 12 / 32 | 10 / 32 |
-| `listModels` | `listModels: per-version models from manifest, no plugin code` | 6 / 32 | 5 / 32 |
-| `createAgent` | `createAgent: no plugin code` | 5 / 32 | 4 / 32 |
+| `preparePlugin` | `preparePlugin: 2 versions prepared, digests match, no plugin code` | 12 / 40 | 10 / 40 |
+| `listModels` | `listModels: per-version models from manifest, no plugin code` | 6 / 40 | 6 / 40 |
+| `createAgent` | `createAgent: no plugin code` | 5 / 40 | 5 / 40 |
 
 3 件とも受入は exit 1 になり、求めた検査は Node と Bun 単体の両方で不合格になった。
 

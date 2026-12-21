@@ -5,29 +5,39 @@ import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative } from 'node:path'
+import { isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { gzipSync } from 'node:zlib'
 import { makeTar, packEntries, startServer } from '../packages/runtime/dist/test/util.js'
 
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
-// KUROCO_ACCEPT_ART: 出力先を変える（変異確認が既定の artifacts/ を上書きしないために使う）。指定した時は、その場所の既存の中身を消さない。
+// KUROCO_ACCEPT_ART: 出力先を変える（変異確認が既定の artifacts/ を上書きしないために使う）。相対パスは実行時の cwd から解決する。
 const ART_OVERRIDE = process.env.KUROCO_ACCEPT_ART
-const ART = ART_OVERRIDE ? ART_OVERRIDE : join(ROOT, 'artifacts')
+// 絶対パスに解決して使う。その場所に残っている古い候補（*.tgz）と結果ファイルだけを先に消す（ほかの file は消さない）。
+const ART = ART_OVERRIDE ? resolve(ART_OVERRIDE) : join(ROOT, 'artifacts')
+// 時限: 子プロセスが終わらない時は止めて失敗にする（ホストの hang を受入の hang にしない）
+const STEP_TIMEOUT_MS = Number(process.env.KUROCO_ACCEPT_STEP_TIMEOUT_MS ?? 300000)
+const HOST_TIMEOUT_MS = Number(process.env.KUROCO_ACCEPT_HOST_TIMEOUT_MS ?? 180000)
 // 対象は実行中の host の os・cpu。runtime は指定しない（Node と Bun 単体実行ファイルの両方で start できる形）。
 const T = { os: process.platform, cpu: process.arch }
 const PACKS = [['1.0.0', ['synthetic-alpha']], ['2.0.0', ['synthetic-alpha', 'synthetic-beta']]]
 const sha = (b) => createHash('sha256').update(b).digest('hex')
 
 function sh(cmd, args, opts = {}) {
+  const { timeoutMs = STEP_TIMEOUT_MS, ...rest } = opts
   return new Promise((res) => {
-    const c = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'] })
+    const c = spawn(cmd, args, { ...rest, stdio: ['ignore', 'pipe', 'pipe'] })
+    let timedOut = false
+    const timer = setTimeout(() => { timedOut = true; c.kill('SIGKILL') }, timeoutMs)
     let out = ''
     let err = ''
     c.stdout.on('data', (d) => { out += d })
     c.stderr.on('data', (d) => { err += d })
-    c.on('error', (e) => res({ code: -1, out, err: err + String(e) }))
-    c.on('close', (code) => res({ code, out, err }))
+    c.on('error', (e) => { clearTimeout(timer); res({ code: -1, out, err: err + String(e), timedOut }) })
+    c.on('close', (code) => {
+      clearTimeout(timer)
+      res({ code: timedOut ? -2 : code, out, err: timedOut ? `${err}\ntimeout: ${cmd} が ${timeoutMs} ms で終わらず、止めた` : err, timedOut })
+    })
   })
 }
 async function must(what, cmd, args, opts) {
@@ -41,6 +51,7 @@ async function must(what, cmd, args, opts) {
 
 // 1. 候補アーカイブ
 if (!ART_OVERRIDE) rmSync(ART, { recursive: true, force: true })
+else if (existsSync(ART)) for (const n of readdirSync(ART)) if (n.endsWith('.tgz') || n === 'acceptance-result.json') rmSync(join(ART, n), { force: true })
 mkdirSync(ART, { recursive: true })
 await must('npm pack', 'npm', ['pack', '-w', '@kuroco/contract', '-w', '@kuroco/runtime', '--pack-destination', ART], { cwd: ROOT })
 const tgzNames = readdirSync(ART).filter((n) => n.endsWith('.tgz')).sort()
@@ -174,13 +185,14 @@ const foreignCfg = { versionListUrl: `${server.origin}/acc/foreign.json`, versio
 
 async function runHost(label, cmd, args, cwd, storeDir) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg }) } })
+  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)
   return {
     label,
     exit: r.code,
+    timedOut: r.timedOut === true,
     passed: checks.filter((c) => c.ok).length,
     total: checks.length,
     host: lines.find((l) => 'runtime' in l),
