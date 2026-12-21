@@ -86,9 +86,18 @@ const depFiles = (base) => [
   { path: `${base}/node_modules/${DEP}/package.json`, data: DEP_PKG },
   { path: `${base}/node_modules/${DEP}/index.mjs`, data: DEP_SRC },
 ]
+// c-inpack の別形: 直下に index を置かず、package.json の exports か main だけが dist/index.js を指す依存
+const DEP_EXPORTS = 'kuroco-synth-dep-exportsonly'
+const DEP_MAIN = 'kuroco-synth-dep-mainonly'
+const distDepFiles = (base, name, pkg) => [
+  { path: `${base}/node_modules/${name}/package.json`, data: JSON.stringify({ name, version: '0.0.0', type: 'module', ...pkg }) },
+  { path: `${base}/node_modules/${name}/dist/index.js`, data: DEP_SRC },
+]
 const entrySrc = (id, importLine) => [
   importLine,
   `const ID = '${id}'`,
+  // ロード検知のマーカー（入口の本体が評価された回数を host が数える）
+  ';(globalThis.__kurocoLoads ??= []).push(ID)',
   'export default {',
   '  create() {',
   '    return {',
@@ -122,6 +131,8 @@ const SHAPES = [
   { id: 'shape-relative', version: '10.0.2', kind: 'b-relative', expect: 'completed', entry: entrySrc('shape-relative', `import { depValue } from './node_modules/${DEP}/index.mjs'`), extra: depFiles('plugins/shape') },
   { id: 'shape-bare-missing', version: '10.0.3', kind: 'c-missing', expect: 'load-failed', entry: entrySrc('shape-bare-missing', "import { depValue } from 'kuroco-synth-missing-dep'"), extra: [] },
   { id: 'shape-bare-inpack', version: '10.0.4', kind: 'c-inpack', expect: 'record', entry: entrySrc('shape-bare-inpack', `import { depValue } from '${DEP}'`), extra: depFiles('plugins/shape') },
+  { id: 'shape-bare-exportsonly', version: '10.0.5', kind: 'c-inpack-exportsonly', expect: 'record', entry: entrySrc('shape-bare-exportsonly', `import { depValue } from '${DEP_EXPORTS}'`), extra: distDepFiles('plugins/shape', DEP_EXPORTS, { exports: { '.': './dist/index.js' } }) },
+  { id: 'shape-bare-mainonly', version: '10.0.6', kind: 'c-inpack-mainonly', expect: 'record', entry: entrySrc('shape-bare-mainonly', `import { depValue } from '${DEP_MAIN}'`), extra: distDepFiles('plugins/shape', DEP_MAIN, { main: './dist/index.js' }) },
 ]
 const shapeBase = JSON.parse(readFileSync(join(ROOT, 'packages/contract/fixtures/packs/v2.0.0/plugins/alpha/manifest.json'), 'utf8'))
 const shapeVersions = SHAPES.map((s) => {
@@ -142,9 +153,16 @@ const shapesCfg = {
   cases: SHAPES.map(({ id, version, kind, expect }) => ({ id, version, kind, expect })),
 }
 
+// 3c. host と異なる対象の成果物（準備・照会はでき、start はコードを読まずに unsupported/target_mismatch）
+const FT = { os: T.os === 'linux' ? 'darwin' : 'linux', cpu: T.cpu }
+const foreignTgz = gzipSync(makeTar(packEntries('2.0.0', FT)))
+server.routes.set('/acc/foreign-2.0.0.tar.gz', { body: foreignTgz })
+server.routes.set('/acc/foreign.json', { body: JSON.stringify({ schemaVersion: 1, versions: [{ version: '2.0.0', target: FT, archive: 'foreign-2.0.0.tar.gz', sha256: sha(foreignTgz), pluginIds: ['synthetic-alpha', 'synthetic-beta'] }] }) })
+const foreignCfg = { versionListUrl: `${server.origin}/acc/foreign.json`, version: '2.0.0', target: FT, sha256: sha(foreignTgz) }
+
 async function runHost(label, cmd, args, cwd, storeDir) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg }) } })
+  const r = await sh(cmd, args, { cwd, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)
@@ -186,6 +204,7 @@ const result = {
   bunStandalone: binInfo,
   workDirOutsideRepo: true,
   shapes: shapesCfg.cases,
+  foreign: foreignCfg,
   runs,
 }
 writeFileSync(join(ART, 'acceptance-result.json'), `${JSON.stringify(result, null, 2)}\n`)

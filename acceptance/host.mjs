@@ -131,25 +131,42 @@ try {
   const h = await errOf(kuroco.inspectSource({ versionListUrl: `http://127.0.0.1:${u.port}${u.pathname}` }))
   check('inspectSource: non-https is refused', h === 'fetch/not_https', { error: h })
 
+  // host と異なる対象の成果物: 準備・照会・createAgent はでき、start はコードを読まずに unsupported/target_mismatch の終端
+  const loadsBeforeForeign = loads().length
+  const pf = await kuroco.preparePlugin({ source: { versionListUrl: cfg.foreign.versionListUrl }, version: cfg.foreign.version, target: cfg.foreign.target })
+  const mf = kuroco.listModels(pf.ref, 'synthetic-alpha')
+  const af = kuroco.createAgent(pf.ref, { pluginId: 'synthetic-alpha', hostDeps })
+  const ef = await collect(await af.start(req('acc-foreign', { scenario: 'ok' })))
+  check('foreign target: prepare / listModels / createAgent work, start is unsupported/target_mismatch without loading code',
+    pf.info.sha256 === cfg.foreign.sha256 && mf.map((x) => x.id).join() === 'syn-small,syn-large' && ef.length === 1 && term(ef)?.status === 'failed'
+      && term(ef)?.failure?.category === 'unsupported' && term(ef)?.failure?.code === 'target_mismatch' && loads().length === loadsBeforeForeign,
+    { target: cfg.foreign.target, models: mf.map((x) => x.id), terminal: term(ef), loadsBefore: loadsBeforeForeign, loads: loads() })
+
   // 自己完結の形（a: bundle / b: パック内相対 import / c-missing: 解決できない bare import / c-inpack: パック内 node_modules への bare import）
   const shapeRun = async (c, requestId) => {
+    // マーカー: 入口の本体が評価された回数（準備前・start 直前・start 後）
+    const n = () => loads().filter((x) => x === c.id).length
+    const before = n()
     const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.shapes.versionListUrl }, version: c.version, target: T })
     const a = kuroco.createAgent(p.ref, { pluginId: c.id, hostDeps })
+    const beforeStart = n()
     const ev = await collect(await a.start(req(requestId, {})))
-    return { text: texts(ev), terminal: term(ev) }
+    return { text: texts(ev), terminal: term(ev), marker: { before, beforeStart, afterStart: n() } }
   }
   const shapeOk = (c, r) => r.terminal?.status === 'completed' && r.text.join() === `${c.id} dep=${cfg.shapes.expectText}`
   for (const c of cfg.shapes.cases) {
     const r = await shapeRun(c, `shape-${c.kind}`)
-    if (c.expect === 'completed') check(`shape ${c.kind}: self-contained pack loads and completes`, shapeOk(c, r), r)
+    check(`shape ${c.kind}: prepare / createAgent evaluate no entry code`, r.marker.before === 0 && r.marker.beforeStart === 0, r.marker)
+    if (c.expect === 'completed') check(`shape ${c.kind}: self-contained pack loads once at start and completes`, shapeOk(c, r) && r.marker.afterStart === 1, r)
     else if (c.expect === 'load-failed') {
       check(`shape ${c.kind}: unresolvable bare import is a typed load failure (failed terminal, no throw)`,
-        r.text.length === 0 && r.terminal?.status === 'failed' && r.terminal?.failure?.category === 'load' && r.terminal?.failure?.code === 'import_failed', r)
+        r.text.length === 0 && r.terminal?.status === 'failed' && r.terminal?.failure?.category === 'load' && r.terminal?.failure?.code === 'import_failed' && r.marker.afterStart === 0, r)
     } else console.log(JSON.stringify({ record: `shape ${c.kind}: observed only, not a pass/fail check`, detail: r }))
   }
   const firstOk = cfg.shapes.cases.find((c) => c.expect === 'completed')
   const again = await shapeRun(firstOk, 'shape-after-failure')
-  check('shape: after a load failure the host process keeps running other packs', shapeOk(firstOk, again), again)
+  check('shape: after a load failure the host process keeps running other packs, without reloading',
+    shapeOk(firstOk, again) && again.marker.before === 1 && again.marker.afterStart === 1, again)
 } catch (e) {
   check('host ran without an unexpected exception', false, { error: e instanceof Error ? (e.stack ?? e.message) : String(e) })
 }
