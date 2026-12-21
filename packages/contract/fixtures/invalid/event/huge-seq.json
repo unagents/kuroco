@@ -1,0 +1,12 @@
+{
+  "description": "seq が安全整数でない",
+  "expect": [
+    "seq:type"
+  ],
+  "input": {
+    "type": "output",
+    "requestId": "r",
+    "seq": 1e+300,
+    "text": "x"
+  }
+}

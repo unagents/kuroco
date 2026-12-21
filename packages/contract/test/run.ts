@@ -8,7 +8,7 @@ import {
   validateRunHandleShape, validateVersionList, type AgentInstance, type Validation, type PluginManifest, type HostDeps,
 } from '../src/index.js'
 
-interface InvalidFixture { description: string; expect: string[]; input: unknown }
+interface InvalidFixture { description: string; expect: string[]; input?: unknown; inputJson?: string }
 
 function keys(v: Validation<unknown>): string[] {
   return v.ok ? [] : v.issues.map((i) => `${i.path}:${i.code}`)
@@ -47,7 +47,8 @@ for (const [dir, fn] of validators) {
   for (const f of listJson(dir)) {
     test(`reject ${f}`, () => {
       const fx = readJson(f) as InvalidFixture
-      const got = keys(fn(fx.input))
+      const input = fx.inputJson !== undefined ? JSON.parse(fx.inputJson) : fx.input
+      const got = keys(fn(input))
       assert.ok(got.length > 0, `${fx.description}: expected rejection`)
       for (const e of fx.expect) assert.ok(got.includes(e), `${fx.description}: want ${e}, got ${JSON.stringify(got)}`)
     })
@@ -74,6 +75,9 @@ test('settings: defaults filled, undeclared/typed/required rejected', () => {
   assert.deepEqual(keys(resolveSettings(m.value.settings, { greeting: 1 })), ['settings.greeting:type'])
   assert.deepEqual(keys(resolveSettings({ k: { type: 'string', required: true } }, {})), ['settings.k:required'])
   assert.deepEqual(keys(resolveSettings({}, { constructor: 1 })), ['settings.constructor:unknown_key'])
+  // 継承名の宣言済み設定は「未指定」として扱う（Object.prototype の値を拾わない）
+  const inh = resolveSettings({ toString: { type: 'string' as const, default: 'd' } }, {})
+  assert.ok(inh.ok); if (inh.ok) assert.equal(inh.value['toString'], 'd')
 })
 
 // ---- イベント列の適合性 ----

@@ -1,6 +1,6 @@
 import { CONTRACT_VERSION, SCHEMA_VERSION } from './version.js'
 import { KurocoError } from './errors.js'
-import { checkPackRelativePath, PLUGIN_ID_PATTERN, VERSION_PATTERN } from './paths.js'
+import { checkPackRelativePath, PLUGIN_ID_PATTERN, SETTING_KEY_PATTERN, VERSION_PATTERN } from './paths.js'
 import {
   IssueCollector, checkSchemaVersion, isObject, join, rejectUnknownKeys, reqArray, reqBoolean, reqObject, reqString,
   type JsonObject, type Validation,
@@ -189,6 +189,7 @@ export function validateManifest(input: unknown): Validation<PluginManifest> {
   const sobj = reqObject(c, '', input, 'settings')
   if (sobj) {
     for (const key of Object.keys(sobj)) {
+      if (!SETTING_KEY_PATTERN.test(key)) { c.add(join('settings', key), 'setting_key', 'invalid setting key'); continue }
       const d = checkSettingDef(c, join('settings', key), sobj[key])
       if (d) settings[key] = d
     }
@@ -230,7 +231,7 @@ export function resolveSettings(
     if (!Object.hasOwn(defs, k)) c.add(join('settings', k), 'unknown_key', `undeclared setting: ${k}`)
   }
   for (const [k, def] of Object.entries(defs)) {
-    const v = g[k]
+    const v = Object.hasOwn(g, k) ? g[k] : undefined
     if (v === undefined) {
       if (def.default !== undefined) out[k] = def.default
       else if (def.required === true) c.add(join('settings', k), 'required', `${k} is required`)

@@ -42,7 +42,7 @@ export function validateEvent(input: unknown): Validation<RunEvent> {
   const type = input['type']
   const requestId = reqString(c, '', input, 'requestId')
   const seq = input['seq']
-  if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0) c.add('seq', 'type', 'seq must be a non-negative integer')
+  if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) c.add('seq', 'type', 'seq must be a non-negative integer')
 
   if (type === 'output') {
     rejectUnknownKeys(c, '', input, ['type', 'requestId', 'seq', 'text'])

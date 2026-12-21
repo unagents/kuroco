@@ -26,7 +26,10 @@ function checkArchiveRef(ref: string): string | undefined {
     if (!ref.startsWith('https://')) return 'archive URL must be https'
     let u: URL
     try { u = new URL(ref) } catch { return 'invalid archive URL' }
-    if (u.username !== '' || u.password !== '') return 'credentials in archive URL'
+    if (/^https:\/\/[^/?#]*@/.test(ref)) return 'credentials in archive URL'
+    if (u.search !== '' || u.hash !== '' || ref.includes('?') || ref.includes('#')) return 'query or fragment in archive URL'
+    if (ref.includes('\\') || /%2e|%2f|%5c/i.test(ref)) return 'encoded or backslash path in archive URL'
+    if (u.pathname.split('/').some((s) => s === '..' || s === '.') || ref.split('/').slice(3).some((s) => s === '..' || s === '.')) return 'dot segment in archive URL'
     if (!u.pathname.endsWith('.tar.gz')) return 'archive must be .tar.gz'
     return undefined
   }
