@@ -3,7 +3,7 @@
 // 試験用 HTTPS から取得し、ストアも repo の外に置く。先に `npm run build` が要る。
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -65,6 +65,16 @@ writeFileSync(join(HOST, 'package.json'), JSON.stringify({ name: 'kuroco-accepta
 await must('npm install (candidate tgz only, offline)', 'npm',
   ['install', '--offline', '--no-audit', '--no-fund', '--no-package-lock', ...tgzNames.map((n) => join(ART, n))], { cwd: HOST })
 copyFileSync(join(ROOT, 'acceptance', 'host.mjs'), join(HOST, 'host.mjs'))
+// KUROCO_ACCEPT_RUNTIME_INDEX: 変異確認用。repo の外へ入れた runtime の写し（HOST の node_modules）の index.js だけを、
+// 指定したファイルの中身で差し替える。repo の build 出力と候補アーカイブは変えない。結果ファイルに差し替えた事を記録する。
+let runtimeIndexOverride
+if (process.env.KUROCO_ACCEPT_RUNTIME_INDEX) {
+  const installed = join(HOST, 'node_modules', '@kuroco', 'runtime', 'dist', 'src', 'index.js')
+  if (!existsSync(installed)) { console.error(`FAILED: runtime の写しに ${installed} が無い`); process.exit(1) }
+  const buf = readFileSync(process.env.KUROCO_ACCEPT_RUNTIME_INDEX)
+  writeFileSync(installed, buf)
+  runtimeIndexOverride = { sha256: sha(buf), bytes: buf.length }
+}
 
 // 3. 試験用 HTTPS と合成パック2版
 const server = await startServer()
@@ -207,6 +217,7 @@ const result = {
   workDirOutsideRepo: true,
   shapes: shapesCfg.cases,
   foreign: foreignCfg,
+  ...(runtimeIndexOverride ? { runtimeIndexOverride } : {}),
   runs,
 }
 writeFileSync(join(ART, 'acceptance-result.json'), `${JSON.stringify(result, null, 2)}\n`)

@@ -1,16 +1,21 @@
-// #5 の変異確認。build 済みの runtime（packages/runtime/dist/src/index.js）の準備・照会・createAgent に
-// プラグイン入口の import を 1 か所ずつ差し込み、受入（acceptance/run.mjs）が該当の検査で落ちる事を確かめる。
-// 受入の出力先は一時ディレクトリにし、既定の artifacts/ は書き換えない。終わりに build 出力を元へ戻す。
+// #5 の変異確認。runtime の準備・照会・createAgent にプラグイン入口の import を 1 か所ずつ差し込み、
+// 受入（acceptance/run.mjs）が該当の検査で落ちる事を確かめる。
+// build 出力（packages/runtime/dist）は読むだけで書き換えない。差し込んだ index.js は一時ディレクトリに作り、
+// 受入が repo の外へ入れた runtime の写し（一時ディレクトリの node_modules/@kuroco/runtime）だけを
+// 環境変数 KUROCO_ACCEPT_RUNTIME_INDEX で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られる。
+// 受入の出力先も一時ディレクトリにし、既定の artifacts/ は書き換えない。一時ディレクトリは終わりに消す。
 // 先に `npm run build` が要る（`npm run acceptance:mutation` は build してから実行する）。
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
-const TARGET = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
+const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
 const LABELS = ['node', 'bun-standalone']
+const sha = (s) => createHash('sha256').update(s).digest('hex')
 
 const MUTATIONS = [
   {
@@ -33,21 +38,20 @@ const MUTATIONS = [
   },
 ]
 
-if (!existsSync(TARGET)) { console.error(`FAILED: ${TARGET} が無い（先に npm run build）`); process.exit(1) }
-const original = readFileSync(TARGET, 'utf8')
+if (!existsSync(SOURCE)) { console.error(`FAILED: ${SOURCE} が無い（先に npm run build）`); process.exit(1) }
+const original = readFileSync(SOURCE, 'utf8')
+const TMP = mkdtempSync(join(tmpdir(), 'kuroco-mutation-'))
 
-function runAcceptance() {
-  const art = mkdtempSync(join(tmpdir(), 'kuroco-mutation-'))
-  try {
-    const r = spawnSync(process.execPath, ['acceptance/run.mjs'], {
-      cwd: ROOT, env: { ...process.env, KUROCO_ACCEPT_ART: art }, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 600000,
-    })
-    const file = join(art, 'acceptance-result.json')
-    const result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
-    return { exit: r.status, result, tail: `${(r.stdout ?? '').slice(-1500)}\n${(r.stderr ?? '').slice(-1500)}` }
-  } finally {
-    rmSync(art, { recursive: true, force: true })
-  }
+// mutatedIndex を渡すと、受入が入れた runtime の写しの index.js をそのファイルで差し替えて実行する
+function runAcceptance(mutatedIndex) {
+  const art = mkdtempSync(join(TMP, 'art-'))
+  const env = { ...process.env, KUROCO_ACCEPT_ART: art }
+  delete env.KUROCO_ACCEPT_RUNTIME_INDEX
+  if (mutatedIndex) env.KUROCO_ACCEPT_RUNTIME_INDEX = mutatedIndex
+  const r = spawnSync(process.execPath, ['acceptance/run.mjs'], { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 600000 })
+  const file = join(art, 'acceptance-result.json')
+  const result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
+  return { exit: r.status, result, tail: `${(r.stdout ?? '').slice(-1500)}\n${(r.stderr ?? '').slice(-1500)}` }
 }
 const failedOf = (result, label) => {
   const run = (result?.runs ?? []).find((x) => x.label === label)
@@ -55,24 +59,30 @@ const failedOf = (result, label) => {
 }
 
 let ok = true
+let baseArchives
 try {
   // 0. 変異なしでは通る事（落ちる原因が変異である事の前提）
   const base = runAcceptance()
-  const baseOk = base.exit === 0 && base.result?.ok === true
+  const baseOk = base.exit === 0 && base.result?.ok === true && base.result?.runtimeIndexOverride === undefined
+  baseArchives = JSON.stringify((base.result?.archives ?? []).map((a) => [a.name, a.sha256]))
   console.log(`baseline（変異なし）: ${baseOk ? 'PASS' : 'FAIL'}${LABELS.map((l) => { const f = failedOf(base.result, l); return f ? ` [${l}] ${f.passed}/${f.total}` : ` [${l}] 結果なし` }).join('')}`)
   if (!baseOk) { ok = false; console.log(base.tail) }
 
-  for (const mu of MUTATIONS) {
+  for (const [i, mu] of MUTATIONS.entries()) {
     const hits = original.match(new RegExp(mu.at.source, 'g')) ?? []
     if (hits.length !== 1) {
       ok = false
       console.log(`mutation「${mu.name}」: FAIL 差し込む場所が ${hits.length} か所（ちょうど 1 か所が要る）`)
       continue
     }
-    writeFileSync(TARGET, original.replace(mu.at, (s) => mu.make(s)))
-    let r
-    try { r = runAcceptance() } finally { writeFileSync(TARGET, original) }
-    let killed = r.exit !== 0 && r.result?.ok === false
+    const mutated = original.replace(mu.at, (s) => mu.make(s))
+    const file = join(TMP, `index-mutated-${i}.js`)
+    writeFileSync(file, mutated)
+    const r = runAcceptance(file)
+    // 受入が実際にこの写しを読んだ事（結果ファイルの記録）と、候補アーカイブが変異なしの時と同じである事
+    const applied = r.result?.runtimeIndexOverride?.sha256 === sha(mutated)
+    const sameArchives = JSON.stringify((r.result?.archives ?? []).map((a) => [a.name, a.sha256])) === baseArchives
+    let killed = r.exit !== 0 && r.result?.ok === false && applied && sameArchives
     const parts = []
     for (const label of LABELS) {
       const f = failedOf(r.result, label)
@@ -80,15 +90,17 @@ try {
       if (!hit) killed = false
       parts.push(`[${label}] ${f ? `${f.passed}/${f.total} exit ${f.exit}、該当の検査 ${hit ? '不合格（期待どおり）' : '合格のまま'}` : '結果なし'}`)
     }
-    console.log(`mutation「${mu.name}」: ${killed ? 'ok（受入が落ちた）' : 'FAIL（受入が検知しなかった）'} 受入 exit ${r.exit} ${parts.join(' ')}`)
+    console.log(`mutation「${mu.name}」: ${killed ? 'ok（受入が落ちた）' : 'FAIL（受入が検知しなかった）'} 受入 exit ${r.exit} ${parts.join(' ')} 写しの差し替え ${applied ? 'ok' : 'FAIL'}、候補アーカイブ ${sameArchives ? '変異なしと同じ' : 'FAIL（変わった）'}`)
     console.log(`  期待する不合格: ${mu.expectFail}`)
     if (!killed) { ok = false; console.log(r.tail) }
   }
 } finally {
-  writeFileSync(TARGET, original)
+  rmSync(TMP, { recursive: true, force: true })
 }
-const restored = readFileSync(TARGET, 'utf8') === original
-console.log(`build 出力の復元: ${restored ? 'ok' : 'FAIL'}`)
-if (!restored) ok = false
+const untouched = readFileSync(SOURCE, 'utf8') === original
+console.log(`build 出力は未変更: ${untouched ? 'ok' : 'FAIL'}`)
+if (!untouched) ok = false
+console.log(`一時ディレクトリの削除: ${existsSync(TMP) ? 'FAIL' : 'ok'}`)
+if (existsSync(TMP)) ok = false
 console.log(`\nmutation result: ${ok ? 'PASS' : 'FAIL'}`)
 process.exit(ok ? 0 : 1)
