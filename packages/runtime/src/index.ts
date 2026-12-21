@@ -11,11 +11,13 @@ import {
 } from '@kuroco/contract'
 import { isObj, validateOptions, type KurocoOptions } from './config.js'
 import { aborted, checkHttpsUrl, errText, fetchAllowed } from './fetch.js'
+import { detectHostTarget, hostSupports } from './host.js'
 import { issuesText, validatePack, type ValidatedPack } from './pack.js'
 import { createRun } from './run.js'
 import { gunzipLimited, parseTar, type PackFile } from './tar.js'
 
 export type { KurocoOptions, ResolveSourceAccess, SourceAccess, StoreConfig, StoreLimits } from './config.js'
+export { detectHostTarget } from './host.js'
 
 interface Prepared {
   dir: string
@@ -62,6 +64,7 @@ function checkPrepare(req: unknown): PrepareArgs {
 export function createKuroco(options: KurocoOptions): Kuroco {
   const opt = validateOptions(options)
   const limits = opt.store.limits
+  const host = detectHostTarget()
   const refs = new WeakMap<object, Prepared>()
   const inflight = new Map<string, Job>()
   const loads = new Map<string, Promise<AgentPlugin>>()
@@ -255,6 +258,10 @@ export function createKuroco(options: KurocoOptions): Kuroco {
         const cancelled = (): RunHandle => createRun({ ...base, allowSend: false, pre: { status: 'cancelled' } })
         try {
           if (signal?.aborted) return cancelled()
+          // 他対象の成果物は準備・照会だけできる。このホストで動かない対象は、コードを読む前に未対応で返す
+          if (!hostSupports(host, p.info.target)) {
+            throw new KurocoError('unsupported', 'target_mismatch', `prepared target ${targetKey(p.info.target)} does not run on this host (${targetKey(host)})`)
+          }
           const mode = m.capabilities.modes.find((x) => x.id === req.mode)
           if (!mode) throw new KurocoError('unsupported', 'unsupported_mode', `mode not supported: ${String(req.mode)}`)
           if (!m.models.some((x) => x.id === req.modelId)) throw new KurocoError('unsupported', 'unsupported_model', `model not supported: ${String(req.modelId)}`)
