@@ -3,11 +3,12 @@
 // build 出力（packages/runtime/dist）は読むだけで書き換えない。差し込んだ index.js は一時ディレクトリに作り、
 // 受入が repo の外へ入れた runtime の写し（一時ディレクトリの node_modules/@kuroco/runtime）だけを
 // 環境変数 KUROCO_ACCEPT_RUNTIME_INDEX で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られる。
-// 受入の出力先も一時ディレクトリにし、既定の artifacts/ は書き換えない。一時ディレクトリは終わりに消す。
+// 受入の出力先も、受入が使う一時ディレクトリ（TMPDIR）も、この確認の一時ディレクトリの中にする。既定の artifacts/ は書き換えない。
+// 受入は別のプロセスグループで動かし、時限切れ・SIGINT・SIGTERM・SIGHUP の時は子孫ごと止めて一時ディレクトリを消す。
 // 先に `npm run build` が要る（`npm run acceptance:mutation` は build してから実行する）。
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,6 +16,16 @@ import { fileURLToPath } from 'node:url'
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
 const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
 const LABELS = ['node', 'bun-standalone']
+const RUN_TIMEOUT_RAW = process.env.KUROCO_MUTATION_RUN_TIMEOUT_MS
+// 受けるのは 10 進の整数（数字だけ）。空文字・小数・符号つき・0x10・1e3 は拒否する（run.mjs の時限値と同じ規則）
+const RUN_TIMEOUT_MS = RUN_TIMEOUT_RAW === undefined ? 600000 : /^[0-9]+$/.test(RUN_TIMEOUT_RAW) ? Number(RUN_TIMEOUT_RAW) : NaN
+// 数でない値・0 以下・setTimeout の上限を超える値は拒否する（NaN では setTimeout がすぐ発火する）
+if (!Number.isFinite(RUN_TIMEOUT_MS) || RUN_TIMEOUT_MS <= 0 || RUN_TIMEOUT_MS > 2147483647) {
+  console.error(`FAILED: KUROCO_MUTATION_RUN_TIMEOUT_MS は 1 以上 2147483647 以下の 10 進の整数（ms、数字だけ）で指定する（指定された値: ${JSON.stringify(RUN_TIMEOUT_RAW)}）`)
+  process.exit(1)
+}
+// 受入に SIGTERM を送ってから、残りを子孫ごと SIGKILL するまでの猶予
+const GRACE_MS = 5000
 const sha = (s) => createHash('sha256').update(s).digest('hex')
 
 const MUTATIONS = [
@@ -40,18 +51,86 @@ const MUTATIONS = [
 
 if (!existsSync(SOURCE)) { console.error(`FAILED: ${SOURCE} が無い（先に npm run build）`); process.exit(1) }
 const original = readFileSync(SOURCE, 'utf8')
-const TMP = mkdtempSync(join(tmpdir(), 'kuroco-mutation-'))
+const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'kuroco-mutation-')))
+// 受入とその子孫が作る一時ファイルもここに入れる（途中で止めても TMP ごと消える）
+const CHILD_TMP = join(TMP, 'tmp')
+mkdirSync(CHILD_TMP)
+
+let current
+// 受入のプロセスグループ（子孫を含む）を止める。グループを作れない環境では子だけを止める
+function killTree(c) {
+  if (!c?.pid) return
+  try { process.kill(-c.pid, 'SIGKILL') } catch { try { c.kill('SIGKILL') } catch { /* 既に終わっている */ } }
+}
+// 受入（run.mjs）は自分の子を別のプロセスグループで動かすので、受入のグループを SIGKILL するだけでは孫が残る。
+// 先に SIGTERM を送って受入自身に子孫を止めさせ、終わるか猶予が過ぎたら、残りをグループごと止める
+function stopAcceptance(c) {
+  if (!c?.pid || c.exitCode !== null || c.signalCode !== null) { killTree(c); return Promise.resolve() }
+  return new Promise((ok) => {
+    const finish = () => { clearTimeout(t); killTree(c); ok() }
+    const t = setTimeout(finish, GRACE_MS)
+    c.once('exit', finish)
+    try { c.kill('SIGTERM') } catch { finish() }
+  })
+}
+function removeTmp() {
+  try { rmSync(TMP, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }) } catch { /* 下の existsSync で不合格にする */ }
+  return !existsSync(TMP)
+}
+let interrupted = false
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(sig, async () => {
+    if (interrupted) return
+    interrupted = true
+    await stopAcceptance(current)
+    const removed = removeTmp()
+    console.error(`中断（${sig}）: 受入のプロセスを止めた。一時ディレクトリの削除: ${removed ? 'ok' : 'FAIL'}`)
+    process.exit(code)
+  })
+}
 
 // mutatedIndex を渡すと、受入が入れた runtime の写しの index.js をそのファイルで差し替えて実行する
 function runAcceptance(mutatedIndex) {
-  const art = mkdtempSync(join(TMP, 'art-'))
-  const env = { ...process.env, KUROCO_ACCEPT_ART: art }
-  delete env.KUROCO_ACCEPT_RUNTIME_INDEX
-  if (mutatedIndex) env.KUROCO_ACCEPT_RUNTIME_INDEX = mutatedIndex
-  const r = spawnSync(process.execPath, ['acceptance/run.mjs'], { cwd: ROOT, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 600000 })
-  const file = join(art, 'acceptance-result.json')
-  const result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
-  return { exit: r.status, result, tail: `${(r.stdout ?? '').slice(-1500)}\n${(r.stderr ?? '').slice(-1500)}` }
+  // 中断の処理が始まった後は、新しい受入を始めない
+  if (interrupted) return new Promise(() => {})
+  return new Promise((res) => {
+    const art = mkdtempSync(join(TMP, 'art-'))
+    const env = { ...process.env, KUROCO_ACCEPT_ART: art, TMPDIR: CHILD_TMP, TMP: CHILD_TMP, TEMP: CHILD_TMP }
+    delete env.KUROCO_ACCEPT_RUNTIME_INDEX
+    delete env.KUROCO_ACCEPT_KEEP
+    if (mutatedIndex) env.KUROCO_ACCEPT_RUNTIME_INDEX = mutatedIndex
+    const c = spawn(process.execPath, ['acceptance/run.mjs'], { cwd: ROOT, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
+    current = c
+    let out = ''
+    let err = ''
+    let timedOut = false
+    c.stdout.on('data', (d) => { out = (out + d).slice(-1500) })
+    c.stderr.on('data', (d) => { err = (err + d).slice(-1500) })
+    let settled = false
+    // 時限切れ: 受入に子孫を止めさせてから残りを止める。pipe が残っても待たないよう stdout・stderr を閉じて結果を返す
+    const timer = setTimeout(() => {
+      timedOut = true
+      void stopAcceptance(c).then(() => {
+        c.stdout.destroy()
+        c.stderr.destroy()
+        done(-2, `\ntimeout: 受入が ${RUN_TIMEOUT_MS} ms で終わらず、子孫ごと止めた`)
+      })
+    }, RUN_TIMEOUT_MS)
+    const done = (exit, note = '') => {
+      // 中断の処理中は結果を返さない（次の変異へ進ませない）
+      if (settled || interrupted) return
+      settled = true
+      clearTimeout(timer)
+      killTree(c) // 受入が終わった後に残った子孫があれば止める
+      current = undefined
+      const file = join(art, 'acceptance-result.json')
+      let result
+      try { result = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined } catch { result = undefined }
+      res({ exit, timedOut, result, tail: `${out}\n${err}${note}` })
+    }
+    c.on('error', (e) => done(-1, `\n${String(e)}`))
+    c.on('close', (code) => done(timedOut ? -2 : code, timedOut ? `\ntimeout: 受入が ${RUN_TIMEOUT_MS} ms で終わらず、子孫ごと止めた` : ''))
+  })
 }
 const failedOf = (result, label) => {
   const run = (result?.runs ?? []).find((x) => x.label === label)
@@ -62,7 +141,7 @@ let ok = true
 let baseArchives
 try {
   // 0. 変異なしでは通る事（落ちる原因が変異である事の前提）
-  const base = runAcceptance()
+  const base = await runAcceptance()
   const baseOk = base.exit === 0 && base.result?.ok === true && base.result?.runtimeIndexOverride === undefined
   baseArchives = JSON.stringify((base.result?.archives ?? []).map((a) => [a.name, a.sha256]))
   console.log(`baseline（変異なし）: ${baseOk ? 'PASS' : 'FAIL'}${LABELS.map((l) => { const f = failedOf(base.result, l); return f ? ` [${l}] ${f.passed}/${f.total}` : ` [${l}] 結果なし` }).join('')}`)
@@ -78,11 +157,12 @@ try {
     const mutated = original.replace(mu.at, (s) => mu.make(s))
     const file = join(TMP, `index-mutated-${i}.js`)
     writeFileSync(file, mutated)
-    const r = runAcceptance(file)
-    // 受入が実際にこの写しを読んだ事（結果ファイルの記録）と、候補アーカイブが変異なしの時と同じである事
+    const r = await runAcceptance(file)
+    // 受入が写しをこの中身で差し替えたという記録（結果ファイル）と、候補アーカイブが変異なしの時と同じである事。
+    // 記録は「差し替えた」事までで、ホストがその写しを読んだ証明ではない。読んだ事は、該当の検査が落ちる事で確かめる
     const applied = r.result?.runtimeIndexOverride?.sha256 === sha(mutated)
     const sameArchives = JSON.stringify((r.result?.archives ?? []).map((a) => [a.name, a.sha256])) === baseArchives
-    let killed = r.exit !== 0 && r.result?.ok === false && applied && sameArchives
+    let killed = r.exit !== 0 && !r.timedOut && r.result?.ok === false && applied && sameArchives
     const parts = []
     for (const label of LABELS) {
       const f = failedOf(r.result, label)
@@ -90,17 +170,20 @@ try {
       if (!hit) killed = false
       parts.push(`[${label}] ${f ? `${f.passed}/${f.total} exit ${f.exit}、該当の検査 ${hit ? '不合格（期待どおり）' : '合格のまま'}` : '結果なし'}`)
     }
-    console.log(`mutation「${mu.name}」: ${killed ? 'ok（受入が落ちた）' : 'FAIL（受入が検知しなかった）'} 受入 exit ${r.exit} ${parts.join(' ')} 写しの差し替え ${applied ? 'ok' : 'FAIL'}、候補アーカイブ ${sameArchives ? '変異なしと同じ' : 'FAIL（変わった）'}`)
+    console.log(`mutation「${mu.name}」: ${killed ? 'ok（受入が落ちた）' : 'FAIL（受入が検知しなかった）'} 受入 exit ${r.exit} ${parts.join(' ')} 写しの差し替えの記録 ${applied ? 'ok' : 'FAIL'}、候補アーカイブ ${sameArchives ? '変異なしと同じ' : 'FAIL（変わった）'}`)
     console.log(`  期待する不合格: ${mu.expectFail}`)
     if (!killed) { ok = false; console.log(r.tail) }
   }
 } finally {
-  rmSync(TMP, { recursive: true, force: true })
+  killTree(current)
+  removeTmp()
 }
 const untouched = readFileSync(SOURCE, 'utf8') === original
 console.log(`build 出力は未変更: ${untouched ? 'ok' : 'FAIL'}`)
 if (!untouched) ok = false
-console.log(`一時ディレクトリの削除: ${existsSync(TMP) ? 'FAIL' : 'ok'}`)
-if (existsSync(TMP)) ok = false
+// 実際に存在しない事を確かめる
+const removed = !existsSync(TMP)
+console.log(`一時ディレクトリの削除: ${removed ? 'ok（存在しない）' : 'FAIL（残っている）'}`)
+if (!removed) ok = false
 console.log(`\nmutation result: ${ok ? 'PASS' : 'FAIL'}`)
 process.exit(ok ? 0 : 1)

@@ -28,7 +28,26 @@ function check(name, ok, detail) {
   console.log(JSON.stringify({ check: name, ok: !!ok, detail }))
 }
 const loads = () => [...(globalThis.__kurocoLoads ??= [])]
-const collect = async (h) => { const out = []; for await (const e of h.events) out.push(e); return out }
+// 時限: start とイベントの読み切りが終わらない時は、hang せずに例外にして検査の不合格にする
+// 値は run.mjs が環境変数を検証して KUROCO_ACCEPT 経由で渡す。ここでも同じ規則（1 以上 2147483647 以下の整数）で確かめ、外れた値は既定に戻さず失敗で終わる
+const ms = (v, def, name) => {
+  if (v === undefined) return def
+  if (!Number.isInteger(v) || v <= 0 || v > 2147483647) {
+    console.error(`FAILED: KUROCO_ACCEPT の ${name} は 1 以上 2147483647 以下の整数（ms）で指定する（指定された値: ${JSON.stringify(v)}）`)
+    process.exit(1)
+  }
+  return v
+}
+const STEP_MS = ms(cfg.stepTimeoutMs, 10000, 'stepTimeoutMs')
+// 「まだ待機中」を確かめる窓。別の依頼の interrupt が遅れて巻き込む場合を拾える長さにする（根拠は acceptance/README.md）
+const PENDING_MS = ms(cfg.pendingWindowMs, 500, 'pendingWindowMs')
+const within = (p, what, ms = STEP_MS) => {
+  let t
+  const limit = new Promise((_, no) => { t = setTimeout(() => no(new Error(`timeout: ${what} did not settle within ${ms} ms`)), ms) })
+  return Promise.race([p, limit]).finally(() => clearTimeout(t))
+}
+const start = (agent, r) => within(Promise.resolve().then(() => agent.start(r)), `start ${r.requestId}`)
+const collect = (h) => within((async () => { const out = []; for await (const e of h.events) out.push(e); return out })(), 'reading events to the end')
 const texts = (evs) => evs.filter((e) => e.type === 'output').map((e) => e.text)
 const term = (evs) => {
   const t = evs.filter((e) => e.type === 'terminal')
@@ -39,7 +58,13 @@ const errOf = async (p) => { try { await p; return 'no error' } catch (e) { retu
 const req = (requestId, input, extra = {}) => ({ requestId, mode: 'chat', modelId: 'syn-small', input, ...extra })
 const hostDeps = { log: () => {} }
 // 非同期に始まった import が入口を評価し終えるのを待つ（同期の直後では、差し込まれた import を検知できない）
-const settle = () => new Promise((ok) => setTimeout(ok, 100))
+// 固定の待ちではなく、ロードの記録が呼び出し時点から増えるまで上限つきで見張る。増えたらすぐ戻り、増えなければ上限まで待つ
+const QUIET_MS = ms(cfg.quietMs, 2000, 'quietMs')
+const settle = async () => {
+  const base = loads().length
+  const end = Date.now() + QUIET_MS
+  while (loads().length === base && Date.now() < end) await new Promise((ok) => setTimeout(ok, 20))
+}
 
 try {
   const kuroco = createKuroco({
@@ -78,80 +103,161 @@ try {
   await settle()
   check('createAgent: no plugin code', loads().length === 0, { loads: loads() })
 
-  const ev2 = await collect(await a2.start(req('acc-v2', { scenario: 'ok' })))
+  const ev2 = await collect(await start(a2, req('acc-v2', { scenario: 'ok' })))
   check('start v2 alpha: loads only synthetic-alpha@2.0.0, completes',
     loads().join() === 'synthetic-alpha@2.0.0' && (texts(ev2)[0] ?? '').includes('synthetic-alpha@2.0.0') && term(ev2)?.status === 'completed' && seqOk(ev2, 'acc-v2'),
     { loads: loads(), text: texts(ev2), terminal: term(ev2) })
 
-  const ev1 = await collect(await a1.start(req('acc-v1', { scenario: 'ok' })))
+  const ev1 = await collect(await start(a1, req('acc-v1', { scenario: 'ok' })))
   check('start v1 alpha: loads synthetic-alpha@1.0.0 separately, v2 not replaced',
     loads().join() === 'synthetic-alpha@2.0.0,synthetic-alpha@1.0.0' && (texts(ev1)[0] ?? '').includes('synthetic-alpha@1.0.0') && term(ev1)?.status === 'completed',
     { loads: loads(), text: texts(ev1), terminal: term(ev1) })
-  const ev2b = await collect(await a2.start(req('acc-v2b', { scenario: 'ok' })))
+  const ev2b = await collect(await start(a2, req('acc-v2b', { scenario: 'ok' })))
   check('start v2 alpha again: still v2, no reload',
     loads().length === 2 && (texts(ev2b)[0] ?? '').includes('synthetic-alpha@2.0.0'), { loads: loads(), text: texts(ev2b) })
 
-  const evb = await collect(await b2.start(req('acc-beta', { scenario: 'echo', text: 'from-beta' })))
+  const evb = await collect(await start(b2, req('acc-beta', { scenario: 'echo', text: 'from-beta' })))
   check('start v2 beta: loaded on demand only now',
     loads().join() === 'synthetic-alpha@2.0.0,synthetic-alpha@1.0.0,synthetic-beta@2.0.0' && texts(evb).join() === 'from-beta' && term(evb)?.status === 'completed',
     { loads: loads(), text: texts(evb) })
 
   const [ra, rb, rw] = await Promise.all([
-    a2.start(req('iso-a', { scenario: 'echo', text: 'only-a' })),
-    a2.start(req('iso-b', { scenario: 'echo', text: 'only-b' })),
-    a2.start(req('iso-w', { scenario: 'wait' })),
+    start(a2, req('iso-a', { scenario: 'echo', text: 'only-a' })),
+    start(a2, req('iso-b', { scenario: 'echo', text: 'only-b' })),
+    start(a2, req('iso-w', { scenario: 'wait' })),
   ])
   const wDone = collect(rw)
   const [ea, eb] = await Promise.all([collect(ra), collect(rb)])
-  const pending = await Promise.race([wDone.then(() => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), 30))])
+  const pending = await Promise.race([wDone.then(() => 'done', () => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), PENDING_MS))])
   check('isolation: concurrent requests on one module keep ids and output apart',
     texts(ea).join() === 'only-a' && texts(eb).join() === 'only-b' && seqOk(ea, 'iso-a') && seqOk(eb, 'iso-b') && pending === 'pending' && loads().length === 3,
     { a: texts(ea), b: texts(eb), waiting: pending, loads: loads() })
-  await rw.interrupt(); await rw.interrupt()
+  await within(rw.interrupt(), 'interrupt iso-w'); await within(rw.interrupt(), 'interrupt iso-w again')
   const ew = await wDone
-  await rw.close(); await rw.close(); await ra.close(); await ra.close()
+  await within(rw.close(), 'close iso-w'); await within(rw.close(), 'close iso-w again')
+  await within(ra.close(), 'close iso-a'); await within(ra.close(), 'close iso-a again')
   check('interrupt: only the waiting request is cancelled, exactly one terminal; interrupt/close repeat safely',
     term(ew)?.status === 'cancelled' && seqOk(ew, 'iso-w') && term(ea)?.status === 'completed' && term(eb)?.status === 'completed',
     { w: term(ew), a: term(ea)?.status, b: term(eb)?.status })
 
-  const rc = await a2.start(req('acc-close', { scenario: 'wait' }))
+  const rc = await start(a2, req('acc-close', { scenario: 'wait' }))
   const cDone = collect(rc)
-  await rc.close(); await rc.close()
+  await within(rc.close(), 'close acc-close'); await within(rc.close(), 'close acc-close again')
   const ec = await cDone
   check('close: releases a waiting run with one cancelled terminal', term(ec)?.status === 'cancelled', { terminal: term(ec) })
 
-  // v1 の依頼が実行中のまま、別の依頼で v2 を使える（1 プロセスで 2 版が同時に動き、互いを置き換えない）
+  // v1 の依頼が実行中のまま、別の依頼で v2 を使える（1 プロセスで 2 版が同時に動き、互いを置き換えない）。
+  // どの手順にも時限があり、版を跨いだ直列化やブロックが起きた時は hang せずに不合格になる
   const loadsBeforeMix = loads().length
-  const r1w = await a1.start(req('mix-v1-wait', { scenario: 'wait' }))
-  const it1 = r1w.events[Symbol.asyncIterator]()
-  const first1 = await it1.next()
-  const w1Done = (async () => {
-    const out = first1.done ? [] : [first1.value]
-    if (first1.done) return out
-    for (;;) { const n = await it1.next(); if (n.done) return out; out.push(n.value) }
-  })()
-  const e2m = await collect(await a2.start(req('mix-v2', { scenario: 'ok' })))
-  const e2b = await collect(await b2.start(req('mix-v2-beta', { scenario: 'echo', text: 'beta-while-v1-runs' })))
-  const e1m = await collect(await a1.start(req('mix-v1', { scenario: 'ok' })))
-  const v1Still = await Promise.race([w1Done.then(() => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), 30))])
-  check('concurrent versions: while a v1 request is running, other requests use v2 (and v1) without reload or replacement',
-    first1.value?.type === 'output' && first1.value?.text === 'waiting'
-      && (texts(e2m)[0] ?? '').includes('synthetic-alpha@2.0.0') && term(e2m)?.status === 'completed' && seqOk(e2m, 'mix-v2')
-      && texts(e2b).join() === 'beta-while-v1-runs' && term(e2b)?.status === 'completed' && seqOk(e2b, 'mix-v2-beta')
-      && (texts(e1m)[0] ?? '').includes('synthetic-alpha@1.0.0') && term(e1m)?.status === 'completed' && seqOk(e1m, 'mix-v1')
-      && v1Still === 'pending' && loads().length === loadsBeforeMix,
-    { v1First: first1.value, v2: texts(e2m), v2beta: texts(e2b), v1: texts(e1m), v1Waiting: v1Still, loadsBefore: loadsBeforeMix, loads: loads() })
-  await r1w.interrupt()
-  const e1w = await w1Done
-  await r1w.close()
-  check('concurrent versions: the running v1 request then ends with its own single cancelled terminal',
-    texts(e1w).join() === 'waiting' && term(e1w)?.status === 'cancelled' && seqOk(e1w, 'mix-v1-wait') && loads().length === loadsBeforeMix,
-    { text: texts(e1w), terminal: term(e1w), loads: loads() })
+  const stillPending = (p) => Promise.race([p.then(() => 'done', () => 'done'), new Promise((ok) => setTimeout(() => ok('pending'), PENDING_MS))])
+  // 始めた待機依頼の控え。途中で例外が出ても、最後に必ず close して読み切る
+  const opened = []
+  const completedWith = (evs, id, mark) => (texts(evs)[0] ?? '').includes(mark) && term(evs)?.status === 'completed' && seqOk(evs, id)
+  // 待機する依頼を始めて最初のイベントまで読む。残りは rest で読み切る
+  const openWaiting = async (agent, requestId) => {
+    const run = await start(agent, req(requestId, { scenario: 'wait' }))
+    const w = { run, first: undefined, rest: Promise.resolve([]) }
+    opened.push(w)
+    const it = run.events[Symbol.asyncIterator]()
+    const first = await within(it.next(), `first event of ${requestId}`)
+    const rest = (async () => {
+      const out = first.done ? [] : [first.value]
+      if (first.done) return out
+      for (;;) { const n = await it.next(); if (n.done) return out; out.push(n.value) }
+    })()
+    // 誰も待っていない間に rest が reject しても unhandled rejection にしない（後で await した側には同じ例外が届く）
+    rest.catch(() => {})
+    w.first = first
+    w.rest = rest
+    return w
+  }
+  let mixError
+  try {
+    const w1 = await openWaiting(a1, 'mix-v1-wait')
+    const e2m = await collect(await start(a2, req('mix-v2', { scenario: 'ok' })))
+    const e2b = await collect(await start(b2, req('mix-v2-beta', { scenario: 'echo', text: 'beta-while-v1-runs' })))
+    const e1m = await collect(await start(a1, req('mix-v1', { scenario: 'ok' })))
+    const v1Still = await stillPending(w1.rest)
+    check('concurrent versions: a v1 request is running (first output seen, still waiting)',
+      w1.first.value?.type === 'output' && w1.first.value?.text === 'waiting' && v1Still === 'pending',
+      { v1First: w1.first.value, v1Waiting: v1Still })
+    check('concurrent versions: v2 alpha completes while the v1 request is running',
+      completedWith(e2m, 'mix-v2', 'synthetic-alpha@2.0.0'), { text: texts(e2m), terminal: term(e2m) })
+    check('concurrent versions: v2 beta completes while the v1 request is running',
+      texts(e2b).join() === 'beta-while-v1-runs' && term(e2b)?.status === 'completed' && seqOk(e2b, 'mix-v2-beta'), { text: texts(e2b), terminal: term(e2b) })
+    check('concurrent versions: another v1 request completes while the v1 request is running',
+      completedWith(e1m, 'mix-v1', 'synthetic-alpha@1.0.0'), { text: texts(e1m), terminal: term(e1m) })
+    check('concurrent versions: no reload or replacement while both versions are in use',
+      loads().length === loadsBeforeMix, { loadsBefore: loadsBeforeMix, loads: loads() })
 
-  const eu = await collect(await a2.start(req('acc-model', { scenario: 'ok' }, { modelId: 'no-such-model' })))
+    // v2 の待機依頼を生かしたまま v1 を interrupt しても、v2 は巻き込まれない
+    const w2 = await openWaiting(a2, 'mix-v2-wait')
+    await within(w1.run.interrupt(), 'interrupt mix-v1-wait')
+    const e1w = await within(w1.rest, 'events of mix-v1-wait after interrupt')
+    await within(w1.run.close(), 'close mix-v1-wait')
+    check('concurrent versions: the running v1 request then ends with its own single cancelled terminal',
+      texts(e1w).join() === 'waiting' && term(e1w)?.status === 'cancelled' && seqOk(e1w, 'mix-v1-wait') && loads().length === loadsBeforeMix,
+      { text: texts(e1w), terminal: term(e1w), loads: loads() })
+    const v2Still = await stillPending(w2.rest)
+    const e2a = await collect(await start(a2, req('mix-v2-after', { scenario: 'ok' })))
+    check('concurrent versions: interrupting the v1 request leaves a waiting v2 request running',
+      w2.first.value?.requestId === 'mix-v2-wait' && w2.first.value?.type === 'output' && v2Still === 'pending'
+        && completedWith(e2a, 'mix-v2-after', 'synthetic-alpha@2.0.0'),
+      { v2First: w2.first.value, v2Waiting: v2Still, after: texts(e2a), terminal: term(e2a) })
+    await within(w2.run.interrupt(), 'interrupt mix-v2-wait')
+    const e2w = await within(w2.rest, 'events of mix-v2-wait after interrupt')
+    await within(w2.run.close(), 'close mix-v2-wait')
+    check('concurrent versions: the waiting v2 request ends only with its own single cancelled terminal',
+      texts(e2w).join() === 'waiting' && term(e2w)?.status === 'cancelled' && seqOk(e2w, 'mix-v2-wait') && loads().length === loadsBeforeMix,
+      { text: texts(e2w), terminal: term(e2w), loads: loads() })
+
+    // v1 と v2 で同じ requestId を同時に使っても、イベントが混ざらない
+    const [s1, s2] = await Promise.all([
+      start(a1, req('mix-same-id', { scenario: 'ok' })),
+      start(a2, req('mix-same-id', { scenario: 'ok' })),
+    ])
+    const [es1, es2] = await Promise.all([collect(s1), collect(s2)])
+    const onlyOwn = (evs, mine, other) => (texts(evs)[0] ?? '').includes(mine) && texts(evs).every((t) => !t.includes(other))
+    check('concurrent versions: the same requestId on v1 and v2 at the same time stays apart',
+      onlyOwn(es1, 'synthetic-alpha@1.0.0', 'synthetic-alpha@2.0.0') && onlyOwn(es2, 'synthetic-alpha@2.0.0', 'synthetic-alpha@1.0.0')
+        && term(es1)?.status === 'completed' && term(es2)?.status === 'completed' && seqOk(es1, 'mix-same-id') && seqOk(es2, 'mix-same-id')
+        && es1.length === e1m.length && es2.length === e2m.length,
+      { v1: texts(es1), v2: texts(es2), v1Terminal: term(es1), v2Terminal: term(es2), counts: [es1.length, e1m.length, es2.length, e2m.length] })
+
+    // 待機中の同じ requestId を v1 と v2 で同時に使い、v1 だけを interrupt しても v2 は巻き込まれない
+    const x1 = await openWaiting(a1, 'mix-same-wait')
+    const x2 = await openWaiting(a2, 'mix-same-wait')
+    const t0 = Date.now()
+    await within(x1.run.interrupt(), 'interrupt mix-same-wait on v1')
+    const ex1 = await within(x1.rest, 'events of mix-same-wait on v1 after interrupt')
+    const cancelMs = Date.now() - t0
+    await within(x1.run.close(), 'close mix-same-wait on v1')
+    const x2Still = await stillPending(x2.rest)
+    check('concurrent versions: with the same waiting requestId on v1 and v2, interrupting v1 cancels only v1',
+      texts(ex1).join() === 'waiting' && term(ex1)?.status === 'cancelled' && seqOk(ex1, 'mix-same-wait')
+        && x2.first.value?.requestId === 'mix-same-wait' && x2.first.value?.type === 'output' && x2Still === 'pending' && loads().length === loadsBeforeMix,
+      { v1Text: texts(ex1), v1Terminal: term(ex1), v2First: x2.first.value, v2Waiting: x2Still, interruptToTerminalMs: cancelMs, pendingWindowMs: PENDING_MS })
+    await within(x2.run.interrupt(), 'interrupt mix-same-wait on v2')
+    const ex2 = await within(x2.rest, 'events of mix-same-wait on v2 after interrupt')
+    await within(x2.run.close(), 'close mix-same-wait on v2')
+    check('concurrent versions: the v2 request with the same requestId then ends with its own single cancelled terminal',
+      texts(ex2).join() === 'waiting' && term(ex2)?.status === 'cancelled' && seqOk(ex2, 'mix-same-wait') && loads().length === loadsBeforeMix,
+      { text: texts(ex2), terminal: term(ex2), loads: loads() })
+  } catch (e) {
+    mixError = e instanceof Error ? e.message : String(e)
+  } finally {
+    // 例外で抜けた時も、始めた待機依頼を閉じて読み切る（時限つき。ここでの失敗は上の mixError で既に不合格になっている）
+    for (const w of opened) {
+      await within(Promise.resolve().then(() => w.run.close()), 'close of a waiting request').catch(() => {})
+      await within(Promise.resolve(w.rest), 'events of a waiting request').catch(() => {})
+    }
+  }
+  check('concurrent versions: every step settled within the time limit (no hang, no unexpected error)', mixError === undefined, { error: mixError })
+
+  const eu = await collect(await start(a2, req('acc-model', { scenario: 'ok' }, { modelId: 'no-such-model' })))
   check('start: unknown model is a failed terminal, no substitution',
     eu.length === 1 && term(eu)?.status === 'failed' && term(eu)?.failure?.code === 'unsupported_model', { terminal: term(eu) })
-  const em = await collect(await a2.start(req('acc-mt', { scenario: 'missing-terminal' })))
+  const em = await collect(await start(a2, req('acc-mt', { scenario: 'missing-terminal' })))
   check('events ending without terminal are closed as a common failure',
     term(em)?.status === 'failed' && term(em)?.failure?.code === 'missing_terminal', { terminal: term(em) })
 
@@ -168,7 +274,7 @@ try {
   const pf = await kuroco.preparePlugin({ source: { versionListUrl: cfg.foreign.versionListUrl }, version: cfg.foreign.version, target: cfg.foreign.target })
   const mf = kuroco.listModels(pf.ref, 'synthetic-alpha')
   const af = kuroco.createAgent(pf.ref, { pluginId: 'synthetic-alpha', hostDeps })
-  const ef = await collect(await af.start(req('acc-foreign', { scenario: 'ok' })))
+  const ef = await collect(await start(af, req('acc-foreign', { scenario: 'ok' })))
   check('foreign target: prepare / listModels / createAgent work, start is unsupported/target_mismatch without loading code',
     pf.info.sha256 === cfg.foreign.sha256 && mf.map((x) => x.id).join() === 'syn-small,syn-large' && ef.length === 1 && term(ef)?.status === 'failed'
       && term(ef)?.failure?.category === 'unsupported' && term(ef)?.failure?.code === 'target_mismatch' && loads().length === loadsBeforeForeign,
@@ -182,7 +288,7 @@ try {
     const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.shapes.versionListUrl }, version: c.version, target: T })
     const a = kuroco.createAgent(p.ref, { pluginId: c.id, hostDeps })
     const beforeStart = n()
-    const ev = await collect(await a.start(req(requestId, {})))
+    const ev = await collect(await start(a, req(requestId, {})))
     return { text: texts(ev), terminal: term(ev), marker: { before, beforeStart, afterStart: n() } }
   }
   const shapeOk = (c, r) => r.terminal?.status === 'completed' && r.text.join() === `${c.id} dep=${cfg.shapes.expectText}`
