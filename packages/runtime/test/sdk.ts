@@ -525,7 +525,7 @@ test('sdk: 残った lock は古くても奪わず、待ち時間を越えたら
   ])
   assert.equal(codeOf(loadErr), 'registry_locked')
   assert.ok(String((loadErr as Error).message).includes('paused-owner') && String((loadErr as Error).message).includes(lock))
-  assert.ok(Date.now() - t0 >= 3000, 'must wait before failing')
+  assert.ok(Date.now() - t0 >= 10000, 'must wait the full lock wait before failing')
   assert.equal(snap(p), before)
   assert.equal(readFileSync(lock, 'utf8'), '99999.paused-owner' + NL)
   assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
@@ -615,7 +615,6 @@ test('sdk: import の間に入口が配置先の外への link へ差し替え�
 })
 
 test('sdk: 解放は自分が排他作成した lock（同じ inode）だけ。更新の間に同じ中身の別 file へ差し替えられた lock は消さない', async () => {
-  if (process.platform === 'win32') return // mkfifo が無い
   const p = fresh()
   const a = asset('t24', '1.0.0', [A, B])
   await kuroco.loadAgent(a.url, { sha256: a.sha256 })
@@ -663,7 +662,7 @@ test('sdk: 解放は自分が排他作成した lock（同じ inode）だけ。�
   await kuroco.loadAgent(a.url, { sha256: a.sha256 })
   assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
   assert.equal(existsSync(lock), false)
-})
+}, { skip: process.platform === 'win32' ? 'no mkfifo on win32' : false })
 
 const failed = await runAll()
 await server.close()

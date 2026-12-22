@@ -21,11 +21,16 @@ export type PromptInput =
 export type Prompt = string | PromptBlock[] | AsyncIterable<PromptInput>
 
 export type PermissionResult =
-  | { behavior: 'allow'; updatedInput?: Record<string, unknown> }
+  | { behavior: 'allow'; updatedInput?: Record<string, unknown>; updatedPermissions?: unknown[] }
   | { behavior: 'deny'; message: string }
-/** Tool の承認・質問の窓口。判断は利用側が行い、plugin が実際の実行先へ接合する。 */
+/**
+ * Tool の承認・質問の窓口。判断は利用側が行い、plugin が実際の実行先へ接合する。
+ * 「今後も許可」は、実行先が示した許可の更新の候補（request.suggestions）を、allow の updatedPermissions へ入れて返す。
+ * Framework は suggestions・updatedPermissions の中身を見ず、変えない。扱えない plugin は明示する（notice か失敗）。
+ * 中断の signal は持たない（中断は abort だけ）。
+ */
 export type CanUseTool = (
-  toolName: string, input: Record<string, unknown>, request: { toolUseId?: string; title?: string },
+  toolName: string, input: Record<string, unknown>, request: { toolUseId?: string; title?: string; suggestions?: unknown[] },
 ) => Promise<PermissionResult>
 
 /** 共通 options。未対応の項目は各 plugin が明示する（notice か失敗）。モデルの指定はここに入れない。 */

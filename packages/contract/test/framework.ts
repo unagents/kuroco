@@ -311,12 +311,13 @@ test('framework: 読み手がやめる・plugin が終わると、継続入力�
   assert.equal(returned, 1)
 })
 
-test('framework: canUseTool は関数のまま渡り、承認・質問の答え（updatedInput.answers）・拒否を変えずに返す', async () => {
+test('framework: canUseTool は関数のまま渡り、承認・今後も許可（suggestions → updatedPermissions）・質問の答え（updatedInput.answers）・拒否を変えずに返す', async () => {
   const calls: unknown[] = []
+  const rule = { type: 'addRules', rules: [{ toolName: 'Bash' }], behavior: 'allow' }
   const canUseTool: CanUseTool = async (toolName, input, request) => {
     calls.push([toolName, input, request])
     if (toolName === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...input, answers: { q1: 'a, b' } } }
-    if (toolName === 'Bash') return { behavior: 'allow' }
+    if (toolName === 'Bash') return { behavior: 'allow', ...(request.suggestions !== undefined ? { updatedPermissions: request.suggestions } : {}) }
     return { behavior: 'deny', message: 'no' }
   }
   let got: unknown[] = []
@@ -330,7 +331,7 @@ test('framework: canUseTool は関数のまま渡り、承認・質問の答え�
       same = ask === canUseTool
       got = [
         await ask('AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }),
-        await ask('Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run' }),
+        await ask('Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run', suggestions: [rule] }),
         await ask('Write', {}, {}),
       ]
       await context.messages('s').result({ type: 'success', finalText: 'ok' })
@@ -342,12 +343,12 @@ test('framework: canUseTool は関数のまま渡り、承認・質問の答え�
   assert.equal(mode, 'plan')
   assert.deepEqual(got, [
     { behavior: 'allow', updatedInput: { questions: ['q1'], answers: { q1: 'a, b' } } },
-    { behavior: 'allow' },
+    { behavior: 'allow', updatedPermissions: [rule] },
     { behavior: 'deny', message: 'no' },
   ])
   assert.deepEqual(calls, [
     ['AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }],
-    ['Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run' }],
+    ['Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run', suggestions: [rule] }],
     ['Write', {}, {}],
   ])
 })
