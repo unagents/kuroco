@@ -1,4 +1,6 @@
-import type { HostDeps, RunHandle, StartRequest } from './plugin.js'
+import type { HostDeps, StartRequest } from './plugin.js'
+import type { HostRunHandle, HostRunHandleV1 } from './host-v2.js'
+import { isModeV2, type StartRequestV2 } from './v2.js'
 import type { Capabilities, ModelEntry, PluginManifest, SettingDef } from './manifest.js'
 import type { Target } from './target.js'
 
@@ -80,7 +82,11 @@ export interface CreateAgentOptions {
 
 /** 共通ハンドル。実行コードのロードは最初の `start` 時。 */
 export interface Agent {
-  start(req: StartRequest, signal?: AbortSignal): Promise<RunHandle>
+  /** `hostContractVersions` を渡したホストは、ハンドルの `contractVersion` を見てイベントを読む。 */
+  start(req: StartRequestV2 & { hostContractVersions: number[] }, signal?: AbortSignal): Promise<HostRunHandle>
+  /** `hostContractVersions` を渡さないホストは v1 だけを読む（省略時は [1]）。 */
+  start(req: StartRequest, signal?: AbortSignal): Promise<HostRunHandleV1>
+  start(req: StartRequestV2, signal?: AbortSignal): Promise<HostRunHandle>
 }
 
 export interface Kuroco {
@@ -98,7 +104,7 @@ export function pluginInfoFromManifest(m: PluginManifest): PluginInfo {
     pluginId: m.pluginId,
     version: m.version,
     contractVersion: m.contractVersion,
-    capabilities: { modes: m.capabilities.modes.map((x) => ({ ...x })), resume: m.capabilities.resume },
+    capabilities: { modes: m.capabilities.modes.map((x) => (isModeV2(x) ? { ...x, output: { ...x.output } } : { ...x })), resume: m.capabilities.resume },
     targets: m.targets.map((t) => ({ ...t })),
     models: m.models.map((x) => ({ ...x })),
     settings: Object.fromEntries(Object.entries(m.settings).map(([k, d]) => [k, d.values ? { ...d, values: [...d.values] } : { ...d }])),
