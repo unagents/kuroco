@@ -281,8 +281,8 @@ function createSdk(): KurocoSDK {
       try { mod = await import(pathToFileURL(a.entry).href) as Record<string, unknown> } catch (e) {
         throw new KurocoError('load', 'import_failed', errText(e), { cause: e })
       }
-      // 検査から import までの間に差し替えられた入口（link・逸脱）を、生成関数を返す前に拒否する。
-      // 配置先を書ける同じ利用者が file の中身を書き換える事は、ここでは防げない（配置先の権限が信頼の境界）
+      // 検査から import までの間に差し替えられた入口（link・逸脱）がこの時点で残っていれば、生成関数を返さずに失敗にする。
+      // これは検出で、防止ではない: 差し替えられた code の最上位は import の時点で既に実行されている。中身の書き換えも検出しない（配置先へ書ける主体が信頼の境界）
       checkTrustedEntry(c.agentsDir, name, a)
       const out = Object.create(null) as AgentExports
       for (const m of a.models) {

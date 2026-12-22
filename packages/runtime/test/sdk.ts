@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { spawn } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -612,6 +612,57 @@ test('sdk: import の間に入口が配置先の外への link へ差し替え�
     assert.equal(g.__kurocoSwap, undefined)
   } finally { g.__kurocoSwap = undefined }
   assert.equal(existsSync(outside), true)
+})
+
+test('sdk: 解放は自分が排他作成した lock（同じ inode）だけ。更新の間に同じ中身の別 file へ差し替えられた lock は消さない', async () => {
+  if (process.platform === 'win32') return // mkfifo が無い
+  const p = fresh()
+  const a = asset('t24', '1.0.0', [A, B])
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  const before = snap(p)
+  const lock = `${p.manifestPath}.lock`
+  const dir = tmp('kuroco-sdk-swap-')
+  const script = join(dir, 'swap.mjs')
+  const data = join(dir, 'before.json')
+  writeFileSync(data, before)
+  // 別プロセス: lock が現れたら、同じ中身（token）の別 file へ差し替えてから、台帳（FIFO）へ中身を流して更新を再開させる
+  writeFileSync(script, [
+    "import { readFileSync, rmSync, writeFileSync } from 'node:fs'",
+    'const [lock, fifo, data] = process.argv.slice(2)',
+    'let out = "swap-failed"',
+    'try {',
+    '  const until = Date.now() + 20000',
+    '  let token = ""',
+    '  while (token === "" && Date.now() < until) {',
+    '    try { token = readFileSync(lock, "utf8") } catch { /* まだ無い */ }',
+    '    if (token === "") Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5)',
+    '  }',
+    '  if (token !== "") { rmSync(lock); writeFileSync(lock, token); out = readFileSync(data, "utf8"); process.stdout.write(token) }',
+    '} finally { writeFileSync(fifo, out) }',
+  ].join(NL) + NL)
+  // 台帳の path を FIFO にする: lock を取った後の読みが、別プロセスが書くまで止まる（lock を持ったまま止まった所有者の再現）
+  rmSync(p.manifestPath)
+  execFileSync('mkfifo', [p.manifestPath])
+  const child = spawn(process.execPath, [script, lock, p.manifestPath, data], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let seen = ''
+  let err = ''
+  child.stdout.on('data', (d: Buffer) => { seen += d.toString('utf8') })
+  child.stderr.on('data', (d: Buffer) => { err += d.toString('utf8') })
+  const done = new Promise<number | null>((resolve) => { child.on('close', (code) => { resolve(code) }) })
+  try {
+    await kuroco.removeAgent('agent-b')
+    assert.equal(await done, 0, err.slice(0, 600))
+  } finally { child.kill() }
+  // 差し替えは実際に起きた（別プロセスが読んだ token は、この更新の物）
+  assert.equal(seen.split('.')[0], String(process.pid))
+  assert.deepEqual(kuroco.listAgents(), ['agent-a'])
+  // 中身が同じでも、自分が作った file ではないので消さない
+  assert.equal(existsSync(lock), true, 'a lock replaced by another file must not be removed')
+  assert.equal(readFileSync(lock, 'utf8'), seen)
+  rmSync(lock)
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
+  assert.equal(existsSync(lock), false)
 })
 
 const failed = await runAll()
