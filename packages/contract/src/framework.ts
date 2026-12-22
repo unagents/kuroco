@@ -6,10 +6,19 @@ import {
   type TaskBody, type ToolCallBody, type ToolResultBody, type UserMessageBody,
 } from './messages.js'
 
-/** 継続入力の 1 件。 */
-export type PromptInput = { text: string; attachments?: AttachmentRef[] }
-/** 単発の入力（文字列）か、開いたままの入力 stream。入力 stream を閉じるとセッションの終了になる。 */
-export type Prompt = string | AsyncIterable<PromptInput>
+/** 型付きの入力ブロック。image は base64 の実データと media type を持つ。Framework は中身を作らず・変えない。 */
+export type PromptBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mediaType: string; data: string }
+/** 継続入力の 1 件。文字列だけの形か、型付きブロックの列。 */
+export type PromptInput =
+  | { text: string; blocks?: undefined; attachments?: AttachmentRef[] }
+  | { blocks: PromptBlock[]; text?: undefined; attachments?: AttachmentRef[] }
+/**
+ * 単発の入力（文字列か型付きブロックの列）か、開いたままの入力 stream。入力 stream を閉じるとセッションの終了になる。
+ * image を扱えない plugin は、その入力を明示して拒否する（notice か失敗）。黙って落とさず、代わりの画像を作らない。
+ */
+export type Prompt = string | PromptBlock[] | AsyncIterable<PromptInput>
 
 export type PermissionResult =
   | { behavior: 'allow'; updatedInput?: Record<string, unknown> }
@@ -86,7 +95,27 @@ export function isModelExport(v: unknown): v is ModelExport {
   return typeof v === 'function' && (v as unknown as Record<symbol, unknown>)[MODEL_EXPORT] === FRAMEWORK_VERSION
 }
 
-/** options の形を検査し、凍結した浅い複製を返す（呼び出し側の後からの変更・別の生成との共有を断つ）。 */
+const isPlain = (v: unknown): v is Record<string, unknown> => {
+  if (typeof v !== 'object' || v === null) return false
+  const p: unknown = Object.getPrototypeOf(v)
+  return p === Object.prototype || p === null
+}
+
+/** 素の object と配列だけを複製して凍結する。関数（canUseTool）や class の instance（SDK の MCP server 等）は参照のまま渡す。 */
+function isolate(v: unknown, seen: Map<object, unknown>): unknown {
+  if (!Array.isArray(v) && !isPlain(v)) return v
+  const hit = seen.get(v)
+  if (hit !== undefined) return hit
+  const out: Record<string, unknown> | unknown[] = Array.isArray(v) ? [] : {}
+  seen.set(v, out)
+  for (const k of Object.keys(v)) {
+    // 代入ではなく定義（__proto__ という key で prototype を差し替えさせない）
+    Object.defineProperty(out, k, { value: isolate((v as Record<string, unknown>)[k], seen), enumerable: true, writable: true, configurable: true })
+  }
+  return Object.freeze(out)
+}
+
+/** options の形を検査し、深く複製して凍結した値を返す（呼び出し側の後からの変更・別の生成との共有を、入れ子の env・mcpServers 等まで断つ）。 */
 export function checkOptions(options: unknown): Options {
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new KurocoError('unsupported', 'invalid_options', 'options must be an object')
@@ -98,16 +127,85 @@ export function checkOptions(options: unknown): Options {
   if (o.canUseTool !== undefined && typeof o.canUseTool !== 'function') {
     throw new KurocoError('unsupported', 'invalid_options', 'canUseTool must be a function')
   }
-  return Object.freeze({ ...o })
+  return isolate(o, new Map()) as Options
+}
+
+const badRequest = (message: string): KurocoError => new KurocoError('unsupported', 'invalid_request', message)
+
+/** 型付きブロックの列の形だけを検査する。中身は複製も変更もしない。 */
+function checkBlocks(v: unknown): void {
+  if (!Array.isArray(v) || v.length === 0) throw badRequest('blocks must be a non-empty array')
+  for (const b of v as unknown[]) {
+    if (typeof b !== 'object' || b === null) throw badRequest('a block must be an object')
+    const { type, text, mediaType, data } = b as { type?: unknown; text?: unknown; mediaType?: unknown; data?: unknown }
+    if (type === 'text') {
+      if (typeof text !== 'string') throw badRequest('a text block requires text')
+    } else if (type === 'image') {
+      if (typeof mediaType !== 'string' || mediaType === '' || typeof data !== 'string' || data === '') {
+        throw badRequest('an image block requires mediaType and base64 data')
+      }
+    } else {
+      throw badRequest('unknown block type')
+    }
+  }
+}
+
+function checkPromptInput(v: unknown): void {
+  if (typeof v !== 'object' || v === null) throw badRequest('an input must be { text } or { blocks }')
+  const { text, blocks } = v as { text?: unknown; blocks?: unknown }
+  if (blocks !== undefined) {
+    if (text !== undefined) throw badRequest('an input takes either text or blocks, not both')
+    checkBlocks(blocks)
+    return
+  }
+  if (typeof text !== 'string') throw badRequest('an input must be { text } or { blocks }')
 }
 
 function checkPrompt(input: unknown): Prompt {
   const p = typeof input === 'object' && input !== null ? (input as { prompt?: unknown }).prompt : undefined
   if (typeof p === 'string') return p
+  if (Array.isArray(p)) { checkBlocks(p); return p as PromptBlock[] }
   if (typeof p === 'object' && p !== null && typeof (p as { [Symbol.asyncIterator]?: unknown })[Symbol.asyncIterator] === 'function') {
     return p as AsyncIterable<PromptInput>
   }
-  throw new KurocoError('unsupported', 'invalid_request', 'query requires { prompt } as a string or an async iterable')
+  throw badRequest('query requires { prompt } as a string, an array of blocks, or an async iterable')
+}
+
+interface Feed { prompt: Prompt; close(): void }
+
+/**
+ * 継続入力を包む。各入力の形を検査し、close() で入力側を終わらせる
+ * （出力を読むのをやめた時・plugin の query が終わった時に、入力の待ちを取り残さない）。
+ * 入力元の next() が返らないままでも、close() の後の next() はすぐ終端を返す。
+ */
+function feedOf(p: Prompt): Feed {
+  if (typeof p === 'string' || Array.isArray(p)) return { prompt: p, close: () => { /* 単発は閉じる物が無い */ } }
+  const done = { done: true as const, value: undefined }
+  let closed = false
+  let src: AsyncIterator<PromptInput> | undefined
+  let release: (() => void) | undefined
+  const stop = new Promise<void>((r) => { release = r })
+  const close = (): void => {
+    if (closed) return
+    closed = true
+    release?.()
+    const it = src
+    if (it !== undefined && typeof it.return === 'function') {
+      try { void Promise.resolve(it.return()).catch(() => { /* 入力元の後始末の失敗は出力に影響させない */ }) } catch { /* 同上 */ }
+    }
+  }
+  const iterator: AsyncIterator<PromptInput> = {
+    async next(): Promise<IteratorResult<PromptInput>> {
+      if (closed) return done
+      src ??= p[Symbol.asyncIterator]()
+      const r: IteratorResult<PromptInput> = await Promise.race([src.next(), stop.then(() => done)])
+      if (closed || r.done === true) return done
+      checkPromptInput(r.value)
+      return { done: false, value: r.value }
+    },
+    async return(): Promise<IteratorResult<PromptInput>> { close(); return done },
+  }
+  return { prompt: { [Symbol.asyncIterator]: () => iterator }, close }
 }
 
 /**
@@ -130,7 +228,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
     let active = false
 
     const query = (input: { prompt: Prompt }): AsyncIterable<Message> => {
-      const prompt = checkPrompt(input)
+      const fed = feedOf(checkPrompt(input))
       if (active) throw new KurocoError('run', 'query_active', 'a query is already running on this model instance')
       active = true
       const queue: Message[] = []
@@ -164,8 +262,8 @@ export function defineModel(create: (options: Options) => PluginImplementation):
         wake()
       }
       let run: Promise<void>
-      try { run = Promise.resolve(impl.query({ prompt }, Object.freeze({ messages }))) } catch (e) { run = Promise.reject(e) }
-      run.then(() => settle('ended'), (e: unknown) => settle('failed', e))
+      try { run = Promise.resolve(impl.query({ prompt: fed.prompt }, Object.freeze({ messages }))) } catch (e) { run = Promise.reject(e) }
+      run.then(() => { fed.close(); settle('ended') }, (e: unknown) => { fed.close(); settle('failed', e) })
 
       const done = { done: true as const, value: undefined }
       const iterator: AsyncIterator<Message> = {
@@ -188,6 +286,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
           state = 'closed'
           queue.length = 0
           wake()
+          fed.close()
           if (running) { try { await impl.abort() } catch { /* 読み手は既にいない */ } }
           return done
         },

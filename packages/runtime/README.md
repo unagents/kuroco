@@ -55,3 +55,40 @@ npm run test:bun
 - 取得のタイムアウトは持たない。止めるのは呼び出し側の `signal`
 - 中断は強制停止ではない（§4）。`signal` の中断や interrupt を無視するプラグイン（import・`probe`・`start` が返らない物）では、`agent.start` は待ち続ける。runtime はプラグインの処理を打ち切らない
 - 承認要求の `requestId` の検証は「同じ agent で実行中の `requestId` の集合」に対して行う。`create(deps)` の依存は agent 単位で、run ごとには分かれない。同じ agent の別 run の id を渡す取り違えは runtime では防がず、プラグイン側の責任（§4「DI はサンドボックスではない」）。別の agent の id、実行中でない id は断る
+
+## 利用側 SDK（singleton `kuroco`）
+`src/sdk.ts`。上の `createKuroco`（v1/v2）とは別の I/F で、配布アセットの登録と、登録済み agent の生成を受け持つ。
+
+```ts
+import { kuroco } from '@kuroco/runtime'
+
+kuroco.configure({ resolveSourceAccess: (url) => ({ allowed: url.startsWith('https://example.com/') }) })
+await kuroco.loadAgent('https://example.com/agent-a-darwin-arm64.tar.gz', { sha256 })
+
+kuroco.listAgents()            // ['agent-a']
+kuroco.agents['agent-a']       // { models: [{ key, value }], defaultModel }
+const agent = await kuroco.createAgent('agent-a', { cwd })
+const model = agent['Model A']()
+for await (const m of model.query({ prompt: 'hello' })) { /* kind で分岐 */ }
+await model.abort()
+```
+
+- 既定の配置は `~/.kuroco/agents.json`（管理用 manifest）と `~/.kuroco/agents/<sha256>/`。`configure`、または `loadAgent`・`removeAgent` の `manifestPath`・`agentsDir` で変えられる（絶対 path）
+- 取得は `resolveSourceAccess` が許可した URL だけ。既定は全て不許可
+- `loadAgent` は取得・sha256 の検証・展開・配置の後に、管理用 manifest へ agent 名で merge する。plugin の code は読まない。`listAgents`・`agents` も読まない
+- 動的 import と options の束縛は `createAgent` の時に行う。モデルは manifest の key の名前の export で解決する（value の名前へは落とさない）
+- `createAgent` は import の前に毎回、台帳の entry が `agentsDir/<sha256>/` の下に在る通常 file で、途中に link が無い事を確かめる。外れていれば `load/entry_untrusted`
+- 台帳の更新は `<manifestPath>.lock`（排他作成の file、中身は所有者の token）で直列にする。待ちは 10 秒で、越えたら `fetch/registry_locked` で失敗する。古さを理由に他者の lock を奪わない。落ちたプロセスの lock が残った時は、エラーの文面に出る path を手で消す
+
+### 配布アセットの作り方（pack）
+1. plugin を build し、入口（例 `agent.mjs`）と依存 file を 1 つの dir に揃える。`@kuroco/contract` は入口から解決できる形で同梱する
+2. その dir の根に `manifest.json` を置く
+   ```json
+   { "version": "1.0.0", "agents": { "agent-a": { "entry": "./agent.mjs", "models": [{ "key": "Model A", "value": "model_a" }], "defaultModel": "Model A" } } }
+   ```
+   1 アセットに複数の agent を入れられる。key は一意、value は重複してよい、`defaultModel` は key
+3. `COPYFILE_DISABLE=1 tar -czf agent-a-darwin-arm64.tar.gz -C <dir> manifest.json agent.mjs`（通常 file と dir だけ。link は拒否される）
+4. `shasum -a 256 agent-a-darwin-arm64.tar.gz` の値を控える
+5. アーカイブの URL を直接渡す時は `loadAgent(url, { sha256 })`（sha256 は必須）。repo の URL を渡す時は、現在のリリースから名前に `<process.platform>-<process.arch>` を含むアーカイブを 1 つ選ぶ。決まらない時は `asset` で名前を指定する
+
+試験は `test/sdk.ts`（`npm run test:node` / `npm run test:bun`）。acceptance（`npm run acceptance`）は v1/v2 の runtime が対象で、この SDK は対象に入っていない。

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
 import { githubLatestReleaseUrl, kuroco, type PlacementOptions } from '../src/index.js'
@@ -34,9 +35,9 @@ async function rejects(run: () => unknown, code: string): Promise<void> {
 }
 
 interface Spec { name: string; file: string; models: Array<{ key: string; value: string }>; exports: Array<[exportName: string, value: string]>; framework?: boolean }
-const A: Spec = { name: 'agent-a', file: 'agent-a.mjs', models: [{ key: 'Model A', value: 'model_a' }, { key: 'Model A (alias)', value: 'model_a' }], exports: [['model_a', 'model_a']] }
+const A: Spec = { name: 'agent-a', file: 'agent-a.mjs', models: [{ key: 'Model A', value: 'model_a' }, { key: 'Model A (alias)', value: 'model_a' }], exports: [['Model A', 'model_a'], ['Model A (alias)', 'model_a']] }
 const B: Spec = { name: 'agent-b', file: 'agent-b.mjs', models: [{ key: 'Model B', value: 'model-b' }], exports: [['Model B', 'model-b']] }
-const C: Spec = { name: 'agent-c', file: 'dist/agent-c.mjs', models: [{ key: 'Model C', value: 'model-c' }], exports: [['model-c', 'model-c']] }
+const C: Spec = { name: 'agent-c', file: 'dist/agent-c.mjs', models: [{ key: 'Model C', value: 'model-c' }], exports: [['Model C', 'model-c']] }
 
 function agentFile(tag: string, s: Spec): string {
   const imp = s.framework === false ? NO_FRAMEWORK : `import { defineModel } from '${CONTRACT_URL}'`
@@ -411,6 +412,16 @@ test('sdk: Framework を実行時 import していない export・欠けた expo
   await kuroco.loadAgent(missing.url, { sha256: missing.sha256 })
   await rejects(() => kuroco.createAgent('agent-b', {}), 'invalid_export')
   await kuroco.removeAgent('agent-b')
+  // value（実モデル名）だけの export は、key の export の代わりにならない
+  const valueOnly = asset('t16value', '1.0.0', [{ ...B, exports: [['model-b', 'model-b']] }])
+  await kuroco.loadAgent(valueOnly.url, { sha256: valueOnly.sha256 })
+  await rejects(() => kuroco.createAgent('agent-b', {}), 'invalid_export')
+  await kuroco.removeAgent('agent-b')
+  // 別名にも、それ自身の key の export が要る
+  const aliasMissing = asset('t16alias', '1.0.0', [{ ...A, exports: [['Model A', 'model_a']] }])
+  await kuroco.loadAgent(aliasMissing.url, { sha256: aliasMissing.sha256 })
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'invalid_export')
+  await kuroco.removeAgent('agent-a')
   const broken = asset('t16broken', '1.0.0', [C], { entries: (e) => e.map((x) => (x.path === C.file ? { ...x, data: 'import \'./nothing-here.mjs\'' } : x)) })
   await kuroco.loadAgent(broken.url, { sha256: broken.sha256 })
   await rejects(() => kuroco.createAgent('agent-c', {}), 'import_failed')
@@ -426,6 +437,157 @@ test('sdk: createAgent は未登録の名前・モデル指定の混入・不正
   await rejects(() => kuroco.createAgent('agent-a', { then: () => {} } as unknown as Options), 'invalid_options')
   await rejects(() => kuroco.createAgent('agent-a', undefined as unknown as Options), 'invalid_options')
   await rejects(() => kuroco.createAgent(1 as unknown as string, {}), 'invalid_request')
+})
+
+test('sdk: 台帳の entry が配置先の digest の dir から外れる・link を通る時は import しない', async () => {
+  const p = fresh()
+  const a = asset('t18', '1.0.0', [A])
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  const good = snap(p)
+  const entry = registry(p).agents['agent-a']?.entry as string
+  const outside = join(tmp('kuroco-sdk-out-'), 'evil.mjs')
+  writeFileSync(outside, `;(globalThis.__kurocoSdkLoads ??= []).push('evil'); export {}`)
+  const rewrite = (change: (agent: { entry: string; sha256: string }) => void): void => {
+    const r = JSON.parse(good) as { agents: Record<string, { entry: string; sha256: string }> }
+    change(r.agents['agent-a'] as { entry: string; sha256: string })
+    writeFileSync(p.manifestPath, JSON.stringify(r))
+  }
+  loads().length = 0
+  // 配置先の外の絶対 path
+  rewrite((x) => { x.entry = outside })
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+  // 正規化されていない path（.. で digest の dir を出入りする）
+  rewrite((x) => { x.entry = `${dirname(entry)}/../${a.sha256}/agent-a.mjs` })
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+  // digest と entry の dir が合わない
+  rewrite((x) => { x.sha256 = 'f'.repeat(64) })
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+  // 台帳は正しいが、入口が配置先の外への link に差し替えられている
+  writeFileSync(p.manifestPath, good)
+  rmSync(entry)
+  symlinkSync(outside, entry)
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+  // 入口が無い
+  rmSync(entry)
+  await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+  assert.deepEqual(loads(), [])
+  assert.equal(existsSync(outside), true)
+})
+
+test('sdk: 入れ子の options（env・mcpServers・allowedTools）は生成ごとに独立し、plugin からも呼び出し側からも汚染されない', async () => {
+  fresh()
+  const a = asset('t19', '1.0.0', [A])
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  type Seen = { frozen: number; env: Record<string, string>; mcpServers: { s: { command: string; args: string[] } }; allowedTools?: string[] }
+  const ask = async (agent: Awaited<ReturnType<typeof kuroco.createAgent>>): Promise<Seen> => {
+    const r: Message[] = []
+    for await (const m of agent['Model A']!().query({ prompt: 'options' })) r.push(m)
+    return JSON.parse(texts(r)[0] as string) as Seen
+  }
+  const env: Record<string, string> = { A: '1' }
+  const mcp = { s: { command: 'x', args: ['a'] } }
+  const tools = ['Bash']
+  const a1 = await kuroco.createAgent('agent-a', { env, mcpServers: mcp, allowedTools: tools })
+  // 呼び出し側が、共有している入れ子の値を後から変える
+  env['A'] = 'changed'
+  mcp.s.args.push('later')
+  tools.push('Edit')
+  const a2 = await kuroco.createAgent('agent-a', { env, mcpServers: mcp })
+  const want1 = { frozen: 2, env: { A: '1' }, mcpServers: { s: { command: 'x', args: ['a'] } }, allowedTools: ['Bash'] }
+  // 同じ agent の 2 つの実体と、別の options の agent を並行に動かす。plugin は毎回書き換えを試みる
+  const [s1, s1b, s2] = await Promise.all([ask(a1), ask(a1), ask(a2)])
+  assert.deepEqual(s1, want1)
+  assert.deepEqual(s1b, want1)
+  assert.deepEqual(s2, { frozen: 2, env: { A: 'changed' }, mcpServers: { s: { command: 'x', args: ['a', 'later'] } } })
+  assert.deepEqual(await ask(a1), want1)
+  // 呼び出し側の object は凍結も汚染もされない
+  assert.equal(Object.isFrozen(env) || Object.isFrozen(mcp) || Object.isFrozen(mcp.s.args) || Object.isFrozen(tools), false)
+  assert.deepEqual(env, { A: 'changed' })
+  assert.deepEqual(mcp.s.args, ['a', 'later'])
+})
+
+test('sdk: 残った lock は古くても奪わず、待ち時間を越えたら台帳を変えずに失敗する（止まっていた所有者の再開で壊れない）', async () => {
+  const p = fresh()
+  const a = asset('t20a', '1.0.0', [A, B])
+  const c = asset('t20c', '1.0.0', [C])
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  const before = snap(p)
+  const lock = `${p.manifestPath}.lock`
+  // 止まっている（または落ちた）所有者の lock。時刻で奪う実装なら必ず奪う古さ（1 時間前）にする
+  writeFileSync(lock, '99999.paused-owner' + NL)
+  const old = new Date(Date.now() - 3600_000)
+  utimesSync(lock, old, old)
+  const t0 = Date.now()
+  let loadErr: unknown
+  await Promise.all([
+    kuroco.loadAgent(c.url, { sha256: c.sha256 }).then(() => { loadErr = 'not thrown' }, (e: unknown) => { loadErr = e }),
+    rejects(() => kuroco.removeAgent('agent-b'), 'registry_locked'),
+  ])
+  assert.equal(codeOf(loadErr), 'registry_locked')
+  assert.ok(String((loadErr as Error).message).includes('paused-owner') && String((loadErr as Error).message).includes(lock))
+  assert.ok(Date.now() - t0 >= 3000, 'must wait before failing')
+  assert.equal(snap(p), before)
+  assert.equal(readFileSync(lock, 'utf8'), '99999.paused-owner' + NL)
+  assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
+  // 所有者が再開して自分の更新を書き、lock を外す。以後の更新はその結果の上に merge される
+  const r = JSON.parse(before) as { agents: Record<string, unknown> }
+  delete r.agents['agent-b']
+  writeFileSync(p.manifestPath, JSON.stringify(r))
+  rmSync(lock)
+  await kuroco.loadAgent(c.url, { sha256: c.sha256 })
+  assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-c'])
+  assert.equal(existsSync(lock), false)
+})
+
+test('sdk: 更新が失敗しても lock を残さず、次の更新が通る', async () => {
+  const p = fresh()
+  const a = asset('t21', '1.0.0', [A, B])
+  const lock = `${p.manifestPath}.lock`
+  writeFileSync(p.manifestPath, '{ broken')
+  await rejects(() => kuroco.loadAgent(a.url, { sha256: a.sha256 }), 'invalid_registry')
+  assert.equal(existsSync(lock), false)
+  rmSync(p.manifestPath)
+  let threw = false
+  try { await kuroco.loadAgent(a.url, { sha256: 'e'.repeat(64) }) } catch { threw = true }
+  assert.ok(threw)
+  assert.equal(existsSync(lock), false)
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
+  assert.equal(existsSync(lock), false)
+})
+
+test('sdk: 別プロセスどうしの並行する登録・削除でも台帳を壊さず、登録を失わない', async () => {
+  const p = fresh()
+  const RUNTIME_URL = new URL('../src/index.js', import.meta.url).href
+  const script = join(tmp('kuroco-sdk-child-'), 'child.mjs')
+  writeFileSync(script, [
+    `import { kuroco } from ${JSON.stringify(RUNTIME_URL)}`,
+    `const j = JSON.parse(process.env.KUROCO_CHILD)`,
+    'kuroco.configure({ manifestPath: j.manifestPath, agentsDir: j.agentsDir, resolveSourceAccess: () => ({ allowed: true, ca: j.ca }), resolveReleaseUrl: (r) => r + "/releases/latest" })',
+    `await kuroco.loadAgent(j.url, { sha256: j.sha256 })`,
+    `for (const n of j.remove) await kuroco.removeAgent(n)`,
+  ].join(NL) + NL)
+  const ca: unknown = server.ca
+  const caText = Array.isArray(ca) ? ca.map(String).join(NL) : String(ca)
+  const N = 6
+  const run = (i: number): Promise<{ code: number | null; err: string }> => {
+    const s: Spec = { name: `agent-p${i}`, file: `p${i}.mjs`, models: [{ key: 'M', value: 'm' }], exports: [['M', 'm']] }
+    const extra: Spec = { name: `agent-x${i}`, file: `x${i}.mjs`, models: [{ key: 'M', value: 'm' }], exports: [['M', 'm']] }
+    const as = asset(`t22-${i}`, '1.0.0', [s, extra])
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, [script], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, KUROCO_CHILD: JSON.stringify({ ...p, ca: caText, url: as.url, sha256: as.sha256, remove: [`agent-x${i}`] }) } })
+      let err = ''
+      child.stderr.on('data', (d: Buffer) => { err += d.toString('utf8') })
+      child.on('close', (code) => { resolve({ code, err }) })
+    })
+  }
+  const own = asset('t22-own', '1.0.0', [A])
+  const [results] = await Promise.all([Promise.all(Array.from({ length: N }, (_, i) => run(i))), kuroco.loadAgent(own.url, { sha256: own.sha256 })])
+  for (const r of results) assert.equal(r.code, 0, r.err.slice(0, 600))
+  assert.deepEqual(kuroco.listAgents(), ['agent-a', ...Array.from({ length: N }, (_, i) => `agent-p${i}`)])
+  assert.equal(Object.keys(registry(p).agents).length, N + 1)
+  assert.equal(existsSync(`${p.manifestPath}.lock`), false)
+  assert.deepEqual(readdirSync(join(p.manifestPath, '..')).filter((n) => n.endsWith('.tmp')), [])
 })
 
 const failed = await runAll()

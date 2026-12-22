@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {
-  MESSAGE_KINDS, defineModel, isModelExport, validateAssetManifest, validateMessage,
-  type Message, type MessageWriter, type Options, type PromptInput,
+  KurocoError, MESSAGE_KINDS, defineModel, isModelExport, validateAssetManifest, validateMessage,
+  type CanUseTool, type Message, type MessageWriter, type Options, type PromptBlock, type PromptInput,
 } from '../src/index.js'
 import { runAll, test } from './harness.js'
 
@@ -107,15 +107,16 @@ const echo = defineModel((options: Options) => {
   return {
     async query({ prompt }, context) {
       const out = context.messages(options.resume ?? options.sessionId ?? 's-echo')
-      const inputs: AsyncIterable<PromptInput> | PromptInput[] = typeof prompt === 'string' ? [{ text: prompt }] : prompt
+      const inputs: AsyncIterable<PromptInput> | PromptInput[] = typeof prompt === 'string' ? [{ text: prompt }] : Array.isArray(prompt) ? [{ blocks: prompt }] : prompt
       for await (const input of inputs) {
+        const text = input.blocks === undefined ? input.text : input.blocks.map((b) => (b.type === 'text' ? b.text : `[image ${b.mediaType} ${b.data.length}]`)).join('')
         aborted = false
         await out.status({ state: 'running' })
-        if (input.text === 'wait' && !aborted) await new Promise<void>((r) => { wake = r })
-        if (input.text === 'fail') throw new Error('boom')
+        if (text === 'wait' && !aborted) await new Promise<void>((r) => { wake = r })
+        if (text === 'fail') throw new Error('boom')
         if (aborted) { await out.result({ type: 'interrupted', reason: `aborts=${aborts}` }); continue }
-        await out.assistant_block({ messageId: 'm', index: 0, block: 'text', text: `${options.cwd ?? ''}|${input.text}` })
-        await out.result({ type: 'success', finalText: input.text })
+        await out.assistant_block({ messageId: 'm', index: 0, block: 'text', text: `${options.cwd ?? ''}|${text}` })
+        await out.result({ type: 'success', finalText: text })
       }
     },
     async abort() { aborts++; aborted = true; const w = wake; wake = undefined; w?.() },
@@ -217,6 +218,138 @@ test('framework: 不正な options・入力・定義を拒否する', async () =
   await rejects(() => defineModel(1 as unknown as () => never), 'invalid_definition')
   await rejects(() => defineModel(() => ({}) as never)({}), 'invalid_implementation')
   await rejects(() => defineModel(() => { throw new Error('x') })({}), 'create_failed')
+})
+
+test('framework: 型付きブロック（text/image）を単発と継続入力で、中身を変えずに plugin へ渡す', async () => {
+  const blocks: PromptBlock[] = [{ type: 'text', text: 'see ' }, { type: 'image', mediaType: 'image/png', data: 'AAAA' }]
+  let seen: unknown
+  const exp = defineModel(() => ({
+    async query({ prompt }, context) {
+      const out = context.messages('s')
+      if (typeof prompt === 'string') throw new Error('unexpected string')
+      if (Array.isArray(prompt)) { seen = prompt; await out.result({ type: 'success', finalText: 'ok' }); return }
+      for await (const input of prompt) { seen = input.blocks; await out.result({ type: 'success', finalText: 'ok' }) }
+    },
+    async abort() { /* 止める物が無い */ },
+  }))
+  assert.deepEqual((await collect(exp({}).query({ prompt: blocks }))).map((m) => m.kind), ['result'])
+  assert.equal(seen, blocks)
+  seen = undefined
+  const input = channel<PromptInput>()
+  input.push({ blocks })
+  input.close()
+  assert.deepEqual((await collect(exp({}).query({ prompt: input }))).map((m) => m.kind), ['result'])
+  assert.equal(seen, blocks)
+  assert.deepEqual(blocks, [{ type: 'text', text: 'see ' }, { type: 'image', mediaType: 'image/png', data: 'AAAA' }])
+  const got = await collect(echo({ cwd: '/w' }).query({ prompt: blocks }))
+  assert.deepEqual(got.flatMap((m) => (m.kind === 'assistant_block' ? [m.text] : [])), ['/w|see [image image/png 4]'])
+})
+
+test('framework: 不正なブロック入力を拒否し、image を扱えない plugin は明示して失敗する', async () => {
+  const bads: unknown[] = [[], [{ type: 'image', mediaType: 'image/png' }], [{ type: 'image', mediaType: '', data: 'AAAA' }], [{ type: 'audio', data: 'x' }], [{ type: 'text' }], ['x'], { blocks: [] }]
+  for (const p of bads) await rejects(() => echo({}).query({ prompt: p } as unknown as { prompt: string }), 'invalid_request')
+  const badInputs: unknown[] = [{}, { text: 1 }, { text: 'a', blocks: [{ type: 'text', text: 'b' }] }, { blocks: [{ type: 'image', data: 'AAAA' }] }, { blocks: [] }, null]
+  for (const bad of badInputs) {
+    const input = channel<PromptInput>()
+    input.push(bad as PromptInput)
+    await rejects(() => collect(echo({}).query({ prompt: input })), 'invalid_request')
+  }
+  const textOnly = defineModel(() => ({
+    async query({ prompt }, context) {
+      if (Array.isArray(prompt) && prompt.some((b) => b.type === 'image')) {
+        throw new KurocoError('unsupported', 'image_unsupported', 'this model does not accept image input')
+      }
+      await context.messages('s').result({ type: 'success', finalText: 'ok' })
+    },
+    async abort() { /* 止める物が無い */ },
+  }))
+  await rejects(() => collect(textOnly({}).query({ prompt: [{ type: 'text', text: 'a' }, { type: 'image', mediaType: 'image/png', data: 'AAAA' }] })), 'image_unsupported')
+  assert.deepEqual((await collect(textOnly({}).query({ prompt: [{ type: 'text', text: 'a' }] }))).map((m) => m.kind), ['result'])
+})
+
+test('framework: 読み手がやめる・plugin が終わると、継続入力の側を閉じて取り残さない', async () => {
+  let returned = 0
+  let n = 0
+  // 1 件目だけ返し、2 件目の next() は返らない入力元
+  const source: AsyncIterable<PromptInput> = {
+    [Symbol.asyncIterator]: () => ({
+      next: (): Promise<IteratorResult<PromptInput>> => (n++ === 0
+        ? Promise.resolve({ done: false as const, value: { text: 'hi' } })
+        : new Promise<IteratorResult<PromptInput>>(() => { /* 返らない */ })),
+      return: async (): Promise<IteratorResult<PromptInput>> => { returned++; return { done: true as const, value: undefined } },
+    }),
+  }
+  let ended: (() => void) | undefined
+  const end = new Promise<void>((r) => { ended = r })
+  let turns = 0
+  const waits = defineModel(() => ({
+    async query({ prompt }, context) {
+      const out = context.messages('s')
+      if (typeof prompt === 'string' || Array.isArray(prompt)) return
+      for await (const input of prompt) { turns += input.text === 'hi' ? 1 : 0; await out.status({ state: 'running' }) }
+      ended?.()
+    },
+    async abort() { /* 止める物が無い */ },
+  }))
+  for await (const m of waits({}).query({ prompt: source })) { assert.equal(m.kind, 'status'); break }
+  await end
+  assert.equal(turns, 1)
+  assert.equal(returned, 1)
+
+  returned = 0
+  n = 0
+  const once = defineModel(() => ({
+    async query({ prompt }, context) {
+      if (typeof prompt === 'string' || Array.isArray(prompt)) return
+      const first = await prompt[Symbol.asyncIterator]().next()
+      await context.messages('s').result({ type: 'success', finalText: first.done === true ? '' : first.value.text ?? '' })
+    },
+    async abort() { /* 止める物が無い */ },
+  }))
+  const got = await collect(once({}).query({ prompt: source }))
+  assert.deepEqual(got.map((m) => (m.kind === 'result' && m.type === 'success' ? m.finalText : m.kind)), ['hi'])
+  assert.equal(returned, 1)
+})
+
+test('framework: canUseTool は関数のまま渡り、承認・質問の答え（updatedInput.answers）・拒否を変えずに返す', async () => {
+  const calls: unknown[] = []
+  const canUseTool: CanUseTool = async (toolName, input, request) => {
+    calls.push([toolName, input, request])
+    if (toolName === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...input, answers: { q1: 'a, b' } } }
+    if (toolName === 'Bash') return { behavior: 'allow' }
+    return { behavior: 'deny', message: 'no' }
+  }
+  let got: unknown[] = []
+  let mode: unknown
+  let same = false
+  const exp = defineModel((options) => ({
+    async query(_input, context) {
+      mode = options.permissionMode
+      const ask = options.canUseTool
+      if (ask === undefined) throw new Error('canUseTool is missing')
+      same = ask === canUseTool
+      got = [
+        await ask('AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }),
+        await ask('Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run' }),
+        await ask('Write', {}, {}),
+      ]
+      await context.messages('s').result({ type: 'success', finalText: 'ok' })
+    },
+    async abort() { /* 止める物が無い */ },
+  }))
+  await collect(exp({ canUseTool, permissionMode: 'plan' }).query({ prompt: 'x' }))
+  assert.equal(same, true)
+  assert.equal(mode, 'plan')
+  assert.deepEqual(got, [
+    { behavior: 'allow', updatedInput: { questions: ['q1'], answers: { q1: 'a, b' } } },
+    { behavior: 'allow' },
+    { behavior: 'deny', message: 'no' },
+  ])
+  assert.deepEqual(calls, [
+    ['AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }],
+    ['Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run' }],
+    ['Write', {}, {}],
+  ])
 })
 
 test('asset manifest: 正本の例を受け入れ、不正を拒否する', () => {

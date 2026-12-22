@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync, lstatSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, isAbsolute, join } from 'node:path'
+import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   ASSET_MANIFEST_FILE, IssueCollector, KurocoError, PLUGIN_ID_PATTERN, SHA256_PATTERN, VERSION_PATTERN,
@@ -56,7 +56,6 @@ interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess:
 const LIMIT_KEYS = ['maxReleaseBytes', 'maxArchiveBytes', 'maxExtractedBytes', 'maxEntries'] as const
 const NL = String.fromCharCode(10)
 const LOCK_WAIT_MS = 10000
-const LOCK_STALE_MS = 30000
 
 const bad = (code: string, m: string): KurocoError => new KurocoError('unsupported', code, m)
 const invalidRegistry = (m: string): KurocoError => new KurocoError('contract', 'invalid_registry', `management manifest: ${m}`)
@@ -130,24 +129,33 @@ function writeRegistry(manifestPath: string, reg: Map<string, RegisteredAgent>):
   }
 }
 
-/** 台帳の読み→変更→書きを、他の登録・削除（別プロセスを含む）と直列にする。lock は dir の作成で取る。 */
+/**
+ * 台帳の読み→変更→書きを、他の登録・削除（別プロセスを含む）と直列にする。
+ * lock は排他作成（wx）の file で、中身は所有者の token。時刻では奪わない: 止まっていた所有者が再開して
+ * 台帳を書く余地を残さないため、待ち時間を越えたら registry_locked で失敗する（fail closed）。
+ * 落ちたプロセスが残した lock は自動では外さない。エラーの文面に lock の path と所有者を出す。
+ */
 async function withLock<T>(manifestPath: string, fn: () => T): Promise<T> {
   const lock = `${manifestPath}.lock`
   try { mkdirSync(dirname(manifestPath), { recursive: true }) } catch (e) {
     throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
   }
+  const token = `${process.pid}.${randomBytes(12).toString('hex')}`
   const deadline = Date.now() + LOCK_WAIT_MS
   for (;;) {
-    try { mkdirSync(lock); break } catch (e) {
+    try { writeFileSync(lock, token + NL, { mode: 0o644, flag: 'wx' }); break } catch (e) {
       if ((e as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
-      // 落ちたプロセスが残した lock は、古ければ外す
-      try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { rmdirSync(lock); continue } } catch { /* 他が外した。取り直す */ }
-      if (Date.now() > deadline) throw new KurocoError('fetch', 'registry_locked', 'management manifest is locked by another update')
+      if (Date.now() > deadline) {
+        let owner = 'unknown'
+        try { owner = readFileSync(lock, 'utf8').trim() || 'unknown' } catch { /* 読めない lock（旧形式の dir など）も奪わない */ }
+        throw new KurocoError('fetch', 'registry_locked', `management manifest is locked by another update (owner ${owner}); if that process is gone, remove ${lock}`)
+      }
       await new Promise<void>((r) => { setTimeout(r, 20) })
     }
   }
   try { return fn() } finally {
-    try { rmdirSync(lock) } catch { /* 古い lock として次の更新が外す */ }
+    // 自分の token の時だけ外す（他の所有者の lock には触れない）
+    try { if (readFileSync(lock, 'utf8').trim() === token) unlinkSync(lock) } catch { /* 残れば次の更新は registry_locked で止まる */ }
   }
 }
 
@@ -167,6 +175,24 @@ function parseRelease(buf: Buffer): ReleaseAsset[] {
     out.push(typeof digest === 'string' ? { name, url, digest } : { name, url })
   }
   return out
+}
+
+/**
+ * 台帳の entry を import してよいか確かめる。台帳の絶対 path だけを信用しない:
+ * 配置先（agentsDir）の digest の dir の下に在り、途中に link が無く、通常 file である事を import の前に毎回確かめる。
+ */
+function checkTrustedEntry(agentsDir: string, name: string, a: RegisteredAgent): void {
+  const untrusted = (why: string, cause?: unknown): KurocoError => new KurocoError('load', 'entry_untrusted', `${name}: ${why}`, { cause })
+  const root = join(agentsDir, a.sha256)
+  const rel = relative(root, a.entry)
+  if (rel === '' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) || join(root, rel) !== a.entry) {
+    throw untrusted('entry is not under the digest directory of agentsDir')
+  }
+  let ok: boolean
+  try {
+    ok = lstatSync(root).isDirectory() && lstatSync(a.entry).isFile() && realpathSync(a.entry) === join(realpathSync(root), rel)
+  } catch (e) { throw untrusted(errText(e), e) }
+  if (!ok) throw untrusted('entry or a directory above it is a link, or entry is not a regular file')
 }
 
 function createSdk(): KurocoSDK {
@@ -238,14 +264,15 @@ function createSdk(): KurocoSDK {
       const bound = checkOptions(options)
       const a = readRegistry(c.manifestPath).get(name)
       if (a === undefined) throw bad('unknown_agent', `agent is not registered: ${name}`)
+      checkTrustedEntry(c.agentsDir, name, a)
       let mod: Record<string, unknown>
       try { mod = await import(pathToFileURL(a.entry).href) as Record<string, unknown> } catch (e) {
         throw new KurocoError('load', 'import_failed', errText(e), { cause: e })
       }
       const out = Object.create(null) as AgentExports
       for (const m of a.models) {
-        // export は key の名前を先に、無ければ value（実モデル名）の名前で探す。別名は同じ export を共有できる
-        const exp = hasOwn(mod, m.key) ? mod[m.key] : hasOwn(mod, m.value) ? mod[m.value] : undefined
+        // export は key の名前だけで選ぶ。value（実モデル名）の export へは代替しない。別名もそれぞれ自分の key の export が要る
+        const exp = hasOwn(mod, m.key) ? mod[m.key] : undefined
         if (!isModelExport(exp)) {
           throw new KurocoError('contract', 'invalid_export', `${name}: the export for model ${JSON.stringify(m.key)} is missing or was not created with defineModel`)
         }

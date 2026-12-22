@@ -14,6 +14,16 @@ const make = (model) => defineModel((options) => {
         turn += 1
         aborted = false
         await out.status({ state: 'running', model })
+        if (input.text === 'options') {
+          // 入れ子の options を書き換えようとする plugin（凍結されていれば例外になる）
+          let frozen = 0
+          try { options.env.POLLUTED = '1' } catch { frozen += 1 }
+          try { options.mcpServers.s.args.push('polluted') } catch { frozen += 1 }
+          const text = JSON.stringify({ frozen, env: options.env, mcpServers: options.mcpServers, allowedTools: options.allowedTools })
+          await out.assistant_block({ messageId: 'm' + turn, index: 0, block: 'text', text })
+          await out.result({ type: 'success', finalText: input.text })
+          continue
+        }
         if (input.text === 'ask') {
           const toolUseId = 'tool-' + turn
           await out.tool_call({ toolUseId, name: 'Bash', input: { command: 'ls' } })

@@ -40,3 +40,31 @@ npm run test:bun   # PATH に bun が必要
 - models は 1 件以上で、`default: true` はちょうど 1 件。0 件・既定無し・複数既定は不正 manifest
 - 設定の `values`（任意）は選べる値の一覧で、`type` と同じ型・1 件以上・重複なし。`default` は `values` に含まれる事。`resolveSettings` は `values` 外の値を `enum` で拒否する
 - ホスト公開APIの型（`src/host.ts`）: `PreparedInfo = { source, version, target, sha256, plugins: PluginInfo[] }`、`PluginInfo = { pluginId, version, contractVersion, capabilities, targets, models, settings }`、`listModels` は `ModelInfo[]`（= `{ id, displayName, default? }`）。取得元は `{ versionListUrl }`。型付き設定は `start` の依頼（`StartRequest.settings`）で渡す
+
+## 作者用 Framework（defineModel）
+plugin が実行時に import する I/F。`src/framework.ts`（defineModel・Options・Prompt）、`src/messages.ts`（9 種の message）、`src/asset.ts`（配布アセットの manifest の検査）。
+
+```js
+import { defineModel } from '@kuroco/contract'
+
+const make = (model) => defineModel((options) => ({
+  async query({ prompt }, context) {
+    const out = context.messages(sessionId) // 実行先から得た実際の sessionId を渡す
+    await out.status({ state: 'running', model })
+    await out.result({ type: 'success', finalText: '...' })
+  },
+  async abort() {},
+}))
+
+const a = make('model_a')
+export { a as 'Model A', a as 'Model A (alias)' }
+```
+
+- export の名前は manifest の `models[].key`。`value`（実モデル名）の名前の export は使われない。同じ `value` を指す別名も、それぞれの key で export する
+- `defineModel` を通さない export（型だけ合わせた関数）は、利用側の `createAgent` が拒否する
+- `Prompt` は `string | PromptBlock[] | AsyncIterable<PromptInput>`。`PromptBlock` は `{ type: 'text', text }` か `{ type: 'image', mediaType, data }`。image を扱えない plugin は notice か失敗で明示して拒否する（黙って落とさない。代わりの画像を作らない）
+- `options` は深い複製を凍結した物が渡る（`canUseTool` は関数のまま）。plugin が入れ子の `env`・`mcpServers` を書き換えても、他の生成には伝わらない
+- `MessageWriter` は `user_message` / `assistant_block` / `tool_call` / `tool_result` / `task` / `status` / `context` / `result` / `notice` の 9 種。`query` の Promise の解決が出力 stream の終端、拒否は stream の失敗になる
+- 利用側が出力 stream を読むのをやめると、実行中なら `abort` が呼ばれ、継続入力の iterator も終了する。以後の書き込みは `run/stream_closed`
+- 公開 I/F に signal / interrupt は無い。止める手段は `abort()` だけ
+- 試験は `test/framework.ts`（`npm run test:node` / `npm run test:bun`）
