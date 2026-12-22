@@ -383,7 +383,7 @@ DI の境界での線引き。エージェントの仕組みとして、どの�
 
 未決: この例の形（Kuroco が DI の口を呼ぶ）と、現行の契約（プラグインがイベントを流す形。§3、6.2）との関係は決めていない。上の線引きの表の「実装の I/O と `AgentPlugin` の契約との変換（イベント、承認・回答の応答の形）」は現行の契約で書いた行で、この例の「小さな口」とは未整理のまま並んでいる。どちらへ揃えるかは、利用者に確認してから決める。
 
-Kuroco は、実行中の設定の切り替え（モデル、権限、作業ディレクトリなど）を持たない（責務の境界がぶれるため）。run に対して持つ口は、`interrupt`・`close`・`answerQuestion` と承認窓口だけ。
+Kuroco は、実行中の設定の切り替え（モデル、権限、作業ディレクトリなど）を持たない（責務の境界がぶれるため）。run に対する操作の口は、`interrupt`・`close`・`answerQuestion` と承認窓口だけ（`events` は出力の流れで、操作の口ではない）。
 
 #### 6.12.2 ホストの呼び方：1 start = 1 回の依頼
 基準は Claude Agent SDK の `query()`。`start` はセッション開始を含む 1 回の依頼で、ホストは依頼（ユーザーの発言）ごとに、その時点の設定と発言を渡して `start` を呼ぶ。
@@ -391,7 +391,7 @@ Kuroco は、実行中の設定の切り替え（モデル、権限、作業デ�
 - 1 回の `start` が 1 回の依頼の run。run の中でターン（モデルの出力と道具の実行の 1 巡）は必要なだけ続き、終わりに依頼の結果（`result`）を返して終端する。
 - 設定・セッション・続きの ID の管理はホスト。Kuroco は続きの ID を保存せず、前の依頼の設定を覚えない。続ける時は、ホストが `resumeRef` を渡す。
 - 設定を変える時は、`interrupt` して新しい `start` を呼ぶ。Kuroco もプラグインも、run の途中でモデルなどの設定を自分で切り替えない。
-- v2 の run は、`send` で次の依頼を受けない。manifest v2 のモードは `send` を持たず（6.7）、`send` が在る manifest v2 は検証で拒否する。v2 の run のハンドルは、型として `send` を持たない（run に対する口は、6.12.1 のとおり `interrupt`・`close`・`answerQuestion` と承認窓口だけ）。§2 の「`send`（対応するモードのみ）」は、v1 のハンドルの記述として残る。`turn.ended` は依頼の中のターンの終わり、`idle` は同じ依頼の中の次のターンまでの状態で、次の依頼の入力待ちではない（6.2）。最終ターンの後の `idle` は、次のターンが続く事を意味しない。v1 のプラグインの `send` は v1 のまま。
+- v2 の run は、`send` で次の依頼を受けない。manifest v2 のモードは `send` を持たず（6.7）、`send` が在る manifest v2 は検証で拒否する。v2 の run のハンドルは、型として `send` を持たない（run に対する操作の口は、6.12.1 のとおり `interrupt`・`close`・`answerQuestion` と承認窓口だけ）。§2 の「`send`（対応するモードのみ）」は、v1 のハンドルの記述として残る。`turn.ended` は依頼の中のターンの終わり、`idle` は同じ依頼の中の次のターンまでの状態で、次の依頼の入力待ちではない（6.2）。最終ターンの後の `idle` は、次のターンが続く事を意味しない。v1 のプラグインの `send` は v1 のまま。
 
 依頼へ足す設定（6.7 の `StartRequestV2` へ足す。`modelId`・`resumeRef` は v1 の項目のまま）:
 
@@ -409,7 +409,7 @@ interface RunOptionCapability { permissionModes: string[]; cwd: boolean; mcpServ
 interface ModeCapabilityV2 { /* 6.7 の項目に加えて */ options: RunOptionCapability }
 ```
 
-- runtime は、プラグインのコードを起動する前に依頼の設定とモードの `options` を照合する。宣言に無い設定（`permissionModes` に無い `permissionMode`、`false` の項目に当たる `cwd`・`mcpServers`・`outputFormat`、`resume: false` のモードへの `resumeRef`）は、`option_unsupported`（v1 の失敗の分類 `unsupported`）で起動前に失敗する（`start` は reject せず、`result` の無い failed 終端の run を返す）。黙って無視せず、別の値へ代替しない。
+- runtime は、プラグインのコードを起動する前に依頼の設定とモードの `options` を照合する。宣言に無い設定（`permissionModes` に無い `permissionMode`、`false` の項目に当たる `cwd`・`mcpServers`・`outputFormat`、`resume: false` のモードへの `resumeRef`。ただし、`options` の宣言を持たない v1 のモードへの `resumeRef` は例外で、v1 の扱いのまま起動する〔6.7〕）は、`option_unsupported`（v1 の失敗の分類 `unsupported`）で起動前に失敗する（`start` は reject せず、`result` の無い failed 終端の run を返す）。黙って無視せず、別の値へ代替しない。
 - `permissionMode` を渡さない依頼では、エージェント DI は実装の最も狭い既定で動かし、ホストが設定した許可を広げない（§2）。
 - `mcpServers` の中身は Kuroco が解釈しない。渡された物より道具・接続先を広げない事は、エージェント DI の責任。
 - v1 のプラグインへ `options` を渡した依頼は、起動前に `option_unsupported` で失敗する（v1 のモードは `options` の宣言を持たない）。`modelId`・`resumeRef` は v1 のまま。
