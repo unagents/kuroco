@@ -7,8 +7,9 @@
  *                      agentOptions?: { [agent]: { options?: object, envInherit?: string[] } }, allowedHosts?: string[] }
  */
 import { createServer } from 'node:http'
-import { randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync } from 'node:fs'
+import { createServer as createHttpsServer } from 'node:https'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createLoadAgent } from './load-agent.mjs'
@@ -25,11 +26,33 @@ const storeDir = resolve(arg('store', join(root, '.local/store')))
 const workDir = resolve(arg('work', join(root, '.local/work')))
 mkdirSync(workDir, { recursive: true })
 
+// ---- LAN 公開用の任意オプション（既定では無効。loopback 以外で待ち受ける時は TLS とパスコードを必須にする） ----
+//   --tls-cert <pem> --tls-key <pem> --auth-file <権限 600 のパスコード> --allow-cidr 192.168.1.0/24[,..]
+const tlsCert = arg('tls-cert'), tlsKey = arg('tls-key'), authFile = arg('auth-file')
+const tls = tlsCert && tlsKey ? { cert: readFileSync(resolve(tlsCert)), key: readFileSync(resolve(tlsKey)) } : null
+const scheme = tls ? 'https' : 'http'
+let passHash = null
+if (authFile) {
+  if (!tls) throw new Error('--auth-file は --tls-cert / --tls-key と一緒に使う（平文 HTTP にパスコードを載せない）')
+  if (statSync(resolve(authFile)).mode & 0o077) throw new Error('--auth-file の権限は 600 にする')
+  const pc = readFileSync(resolve(authFile), 'utf8').trim()
+  if (pc.length < 16) throw new Error('--auth-file のパスコードは 16 文字以上')
+  passHash = createHash('sha256').update(pc).digest()
+}
+if (!['127.0.0.1', 'localhost', '::1'].includes(host) && !passHash) throw new Error('loopback 以外で待ち受ける時は --tls-cert / --tls-key / --auth-file が必要')
+const ip4 = (a) => { const m = /^(?:::ffff:)?(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(a ?? ''); return m && m.slice(1).every((x) => +x <= 255) ? ((+m[1] << 24) | (+m[2] << 16) | (+m[3] << 8) | +m[4]) >>> 0 : null }
+const cidrs = (arg('allow-cidr') ?? '').split(',').filter(Boolean).map((c) => { const [a, b] = c.split('/'); const bits = Number(b ?? 32); const n = ip4(a); if (n === null || !(bits >= 0 && bits <= 32)) throw new Error('--allow-cidr が不正: ' + c); const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0; return { net: (n & mask) >>> 0, mask } })
+const remoteOk = (a) => { if (cidrs.length === 0) return true; const n = ip4(a); return n !== null && cidrs.some((c) => ((n & c.mask) >>> 0) === c.net) }
+const tokens = new Map(), loginFails = []
+const SESSION_MS = 12 * 3600 * 1000
+const HTML_HEAD = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; form-action 'self'", 'x-content-type-options': 'nosniff' }
+const LOGIN_HTML = '<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>検証 Web ログイン</title><body style="font-family:sans-serif;max-width:24rem;margin:3rem auto"><h1 style="font-size:1.1rem">検証 Web（模擬専用）</h1><form method="post" action="/login"><label>パスコード <input type="password" name="passcode" autocomplete="off" autofocus required></label> <button type="submit">入る</button></form></body></html>'
+
 const isUrl = (s) => /^[a-z][a-z0-9+.-]*:/i.test(s)
 const sources = new Map()
 for (const s of config.sources ?? []) {
   sources.set(s.id, {
-    id: s.id, label: s.label ?? s.id, hideUrl: s.hideUrl === true,
+    id: s.id, label: s.label ?? s.id, hideUrl: s.hideUrl === true || passHash !== null, // パスコードありの公開では、取得元の場所（ローカルの絶対パスを含む）を画面へ出さない
     versionListUrl: isUrl(s.versionListUrl) ? s.versionListUrl : resolve(configDir, s.versionListUrl),
     localNodeModules: s.localNodeModules ? resolve(configDir, s.localNodeModules) : undefined,
     last: null,
@@ -133,9 +156,39 @@ const okHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port
 async function handle(req, res) {
   // DNS rebinding と他サイトからの POST を弾く
   if (!okHosts.has(req.headers.host ?? '')) throw fail(403, 'bad_host', 'Host が許可外')
-  if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) throw fail(403, 'bad_origin', 'Origin が許可外')
+  if (!remoteOk(req.socket.remoteAddress)) throw fail(403, 'bad_remote', '接続元が許可外')
+  if (req.headers.origin && req.headers.origin !== `${scheme}://${req.headers.host}`) throw fail(403, 'bad_origin', 'Origin が許可外')
   const u = new URL(req.url ?? '/', 'http://x')
   const p = u.pathname.split('/').filter(Boolean)
+  if (passHash) {
+    // パスコードのログイン（cookie は HttpOnly / Secure / SameSite=Strict）。GET 以外は同一 Origin の明示を必須にする
+    const tok = /(?:^|;\s*)kvw_session=([a-f0-9]{64})/.exec(req.headers.cookie ?? '')?.[1]
+    const authed = tok !== undefined && (tokens.get(tok) ?? 0) > Date.now()
+    if (req.method !== 'GET' && req.headers.origin !== `${scheme}://${req.headers.host}`) throw fail(403, 'bad_origin', 'Origin が必要')
+    if (u.pathname === '/login') {
+      if (req.method === 'GET') { res.writeHead(200, HTML_HEAD); return res.end(LOGIN_HTML) }
+      if (req.method !== 'POST') throw fail(405, 'method', 'method')
+      const now = Date.now()
+      while (loginFails.length && loginFails[0] < now - 60000) loginFails.shift()
+      if (loginFails.length >= 5) throw fail(429, 'too_many_attempts', '試行が多すぎる。1 分待つ')
+      if (!/^application\/x-www-form-urlencoded/i.test(req.headers['content-type'] ?? '')) throw fail(415, 'bad_content_type', 'content-type')
+      const chunks = []; let n = 0
+      for await (const c of req) { n += c.length; if (n > 1024) throw fail(413, 'too_large', '本文が大きすぎる'); chunks.push(c) }
+      const given = createHash('sha256').update(new URLSearchParams(Buffer.concat(chunks).toString('utf8')).get('passcode') ?? '').digest()
+      if (!timingSafeEqual(given, passHash)) { loginFails.push(now); console.error(`[login] 失敗 from ${req.socket.remoteAddress}`); throw fail(401, 'bad_passcode', 'パスコードが違う') }
+      const t = randomBytes(32).toString('hex')
+      tokens.set(t, now + SESSION_MS)
+      for (const [k, v] of tokens) if (v < now) tokens.delete(k)
+      console.error(`[login] 成功 from ${req.socket.remoteAddress}`)
+      res.writeHead(303, { location: '/', 'set-cookie': `kvw_session=${t}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`, 'cache-control': 'no-store' })
+      return res.end()
+    }
+    if (!authed) {
+      if (req.method === 'GET' && STATIC[u.pathname]) { res.writeHead(302, { location: '/login', 'cache-control': 'no-store' }); return res.end() }
+      throw fail(401, 'unauthorized', 'ログインが必要')
+    }
+    if (u.pathname === '/logout' && req.method === 'POST') { tokens.delete(tok); res.writeHead(303, { location: '/login', 'set-cookie': 'kvw_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0', 'cache-control': 'no-store' }); return res.end() }
+  }
   if (req.method === 'GET' && STATIC[u.pathname]) {
     const [f, type] = STATIC[u.pathname]
     res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store', 'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'", 'x-content-type-options': 'nosniff' })
@@ -200,7 +253,7 @@ async function handle(req, res) {
   throw fail(404, 'not_found', 'not found')
 }
 
-const server = createServer((req, res) => {
+const server = (tls ? (h) => createHttpsServer(tls, h) : createServer)((req, res) => {
   handle(req, res).catch((e) => {
     if (res.headersSent) return res.end()
     const status = e?.status ?? (e?.name === 'LoadError' ? 400 : 500)
@@ -208,5 +261,6 @@ const server = createServer((req, res) => {
     send(res, status, { code: e?.code ?? 'internal', message: status === 500 ? 'サーバー内部の失敗（サーバーのログを見る）' : String(e?.message ?? e) })
   })
 })
-server.listen(port, host, () => console.log(`listening http://${host}:${port}/ (config ${configPath})`))
+server.on('connection', (sock) => { if (!remoteOk(sock.remoteAddress)) sock.destroy() })
+server.listen(port, host, () => console.log(`listening ${scheme}://${host}:${port}/ (config ${configPath})`))
 for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { for (const s of sessions.values()) if (!s.ended) { s.input.close(); void Promise.resolve(s.query.return?.()).catch(() => {}) } server.close(); setTimeout(() => process.exit(0), 500).unref() })

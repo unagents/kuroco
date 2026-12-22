@@ -83,9 +83,18 @@ node scripts/e2e-ui.mjs --base http://127.0.0.1:17721 --playwright <playwright �
 
 `--say-*` は模擬が反応する発言。渡さない項目は SKIP と出る。Playwright はこの repo の依存に入れていない。
 
+```sh
+# LAN 公開用オプションの一巡（一時の自己署名証明書とパスコードで 127.0.0.1 に起こし、終わったら止める。openssl が要る）
+node scripts/e2e-lan.mjs [--port 17731]
+```
+
 ## 安全上の扱い
 
 - 既定の待ち受けは `127.0.0.1`。`Host` と `Origin` を照合し、許可外は 403。
+- loopback 以外で待ち受ける時は `--tls-cert <pem> --tls-key <pem> --auth-file <パスコードのファイル>` が無いと起動を拒否する。`--auth-file` は権限 600・16 文字以上で、TLS と一緒にだけ使える。
+- `--auth-file` を付けると `/login` のパスコード入力が要る（cookie は HttpOnly / Secure / SameSite=Strict、12 時間）。GET 以外は同一 `Origin` が必須、ログイン失敗は 1 分に 5 回まで、`POST /logout` で終了。
+- `--allow-cidr 192.168.1.0/24[,..]` を付けると、IPv4 の接続元がその範囲の外なら応答せず切断する。
+- `--host` が `127.0.0.1` 以外の時は、設定の `allowedHosts` に無い `Host` も `<host>:<port>` だけ通す。
 - ブラウザへ出すのは取得結果・message・承認要求だけ。実行ファイルの場所と環境変数はサーバー側の設定に閉じる。
 - アーカイブは掲載の SHA-256 と照合してから展開し、展開先の外を指すパスは拒否する。
 - 同時セッションは 6 件まで。
