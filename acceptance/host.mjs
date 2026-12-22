@@ -310,13 +310,14 @@ try {
   // consumer はイベントの type だけで表示・制御する（プラグイン名・ベンダー名の分岐も、生の SDK イベントも無い）
   const v2Log = (key, requestId) => ((globalThis.__kurocoV2 ??= {})[key] ?? []).filter((x) => x.startsWith(`${requestId}:`)).map((x) => x.slice(requestId.length + 1))
   const consumeV2 = async (h, interruptOn) => {
-    const view = { text: '', tools: [], progress: [], context: '', approvals: [], questions: 0, states: [], final: '' }
+    const view = { text: '', delta: '', tools: [], progress: [], context: '', approvals: [], questions: 0, states: [], final: '' }
     const events = []
     const answerResults = []
     for await (const e of h.events) {
       events.push(e)
       if (interruptOn !== undefined && e.type === interruptOn) void h.interrupt()
       switch (e.type) {
+        case 'message.delta': if (e.block === 'text') view.delta += e.textDelta; break
         case 'message.block': if (e.block === 'text') view.text += e.text; break
         case 'tool.called': view.tools.push(`${e.name}(${e.input.known ? JSON.stringify(e.input.value) : '?'})`); break
         case 'tool.finished': view.tools.push(`${e.callId}:${e.outcome}:${e.output.known ? e.output.value : '?'}`); break
@@ -363,7 +364,7 @@ try {
   const [vClaude, vCodex, vJai] = cfg.v2.plugins
   const c1 = await v2Run(vClaude, 'v2-claude')
   check('v2 claude-like: one consumer shows text / tool / context, the approved operation runs once, host seq is contiguous',
-    c1.contractVersion === 2 && c1.view.final === 'completed' && c1.view.text === 'Hello world' && c1.view.tools.join('|') === 'Bash({"cmd":"ls"})|c1:succeeded:ok'
+    c1.contractVersion === 2 && c1.view.final === 'completed' && c1.view.text === 'Hello world' && c1.view.delta === 'Hello world' && c1.view.tools.join('|') === 'Bash({"cmd":"ls"})|c1:succeeded:ok'
       && c1.view.context === '1200/200000' && c1.view.approvals.join() === 'operation' && c1.windowCalls.join() === 'operation'
       && c1.executed.join() === 'Bash' && c1.view.states.includes('waiting_input') && c1.view.states.at(-1) === 'idle' && c1.seqOk, c1)
   const x1 = await v2Run(vCodex, 'v2-codex')
@@ -386,6 +387,36 @@ try {
   const f1 = await v2Run(vJai, 'v2-jai-forbidden', { input: { scenario: 'forbidden' } })
   check('v2 plugin-emitted state waiting_input ends the run as contract / plugin_event_forbidden',
     f1.terminal?.status === 'failed' && f1.terminal?.failure?.category === 'contract' && f1.terminal?.failure?.code === 'plugin_event_forbidden' && !f1.view.states.includes('waiting_input'), f1)
+  // 契約 v2（仕様 §6.10 ケース 12・13）: 起動前の照合を createAgent → start の実経路で確かめる。
+  // 照合で落ちる時は、プラグインのコードを読まず、承認窓口も呼ばない
+  const v2Pre = async (requestId, deps, extra) => {
+    const before = loads().length
+    const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.v2.versionListUrl }, version: cfg.v2.version, target: T })
+    const a = kuroco.createAgent(p.ref, { pluginId: vClaude, hostDeps: deps })
+    let failure
+    let thrown = false
+    let types = []
+    try {
+      const h = await start(a, req(requestId, {}, extra))
+      const r = await within(consumeV2(h), `v2 pre ${requestId}`)
+      types = r.events.map((e) => e.type)
+      failure = r.events.find((e) => e.type === 'terminal')?.failure
+    } catch (e) {
+      thrown = true
+      failure = typeof e?.toFailure === 'function' ? e.toFailure() : { category: e?.category, code: e?.code, message: e instanceof Error ? e.message : String(e) }
+    }
+    await new Promise((ok) => setTimeout(ok, 30))
+    return { failure, thrown, types, loadsDelta: loads().length - before, pluginRan: JSON.stringify(globalThis.__kurocoV2 ?? {}).includes(`${requestId}:`) }
+  }
+  const preWindow = []
+  const n12 = await v2Pre('v2-pre-hostver', { log: () => {}, requestApproval: (r) => { preWindow.push(r.kind); return Promise.resolve({ approved: true }) } }, { interaction: { approval: true, question: true } })
+  check('v2 start negotiation (6.10-12): createAgent -> start without hostContractVersions fails as unsupported / host_contract_unsupported before any plugin code',
+    n12.failure?.category === 'unsupported' && n12.failure?.code === 'host_contract_unsupported' && n12.loadsDelta === 0 && !n12.pluginRan && preWindow.length === 0
+      && !n12.types.some((t) => t !== 'terminal'), { ...n12, preWindow })
+  const n13 = await v2Pre('v2-pre-interaction', { log: () => {} }, { hostContractVersions: [1, 2], interaction: { approval: true, question: true } })
+  check('v2 start negotiation (6.10-13): interaction.approval without an approval window fails as unsupported / interaction_mismatch before any plugin code',
+    n13.failure?.category === 'unsupported' && n13.failure?.code === 'interaction_mismatch' && n13.loadsDelta === 0 && !n13.pluginRan
+      && !n13.types.some((t) => t !== 'terminal'), n13)
 } catch (e) {
   check('host ran without an unexpected exception', false, { error: e instanceof Error ? (e.stack ?? e.message) : String(e) })
 }

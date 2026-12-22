@@ -68,6 +68,12 @@ const MUTATIONS = [
     make: (s) => s.replace('hostSeq++', 'hostSeq'),
     expectFail: 'v2 claude-like: one consumer shows text / tool / context, the approved operation runs once, host seq is contiguous',
   },
+  {
+    name: 'v2: 起動前の照合の失敗を無視して起動へ進む',
+    at: /if \(!neg\.ok\)/,
+    make: () => `if (false)`,
+    expectFail: 'v2 start negotiation (6.10-12): createAgent -> start without hostContractVersions fails as unsupported / host_contract_unsupported before any plugin code',
+  },
 ]
 
 if (!existsSync(SOURCE)) { console.error(`FAILED: ${SOURCE} が無い（先に npm run build）`); process.exit(1) }

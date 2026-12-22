@@ -119,7 +119,7 @@ export function createRunV2(o: RunV2Options): RunV2Core {
     if (!canApprove) { violation('interaction_violation', 'plugin called the approval window although approval is unavailable for this run'); return DENIED }
     const v = validateApprovalRequestV2(raw)
     if (!v.ok) {
-      finish('failed', { category: 'contract', code: 'invalid_approval_request', message: v.issues.map((i) => `${i.path}:${i.code}`).join(', ') })
+      finish('failed', { category: 'contract', code: 'invalid_event', message: v.issues.map((i) => `${i.path}:${i.code}`).join(', ') })
       return DENIED
     }
     const r = v.value
@@ -148,7 +148,8 @@ export function createRunV2(o: RunV2Options): RunV2Core {
       s?.addEventListener('abort', withdraw, { once: true })
       const approve = o.approve
       if (!approve) { entry.settle('denied', 'response'); return }
-      Promise.resolve().then(() => approve(r, ac.signal)).then(
+      // 窓口へは複製を渡す。ホストが書き換えても、プラグインの依頼と発行済みのイベントは変わらない
+      Promise.resolve().then(() => approve(structuredClone(r), ac.signal)).then(
         (d) => { entry.settle(isObj(d) && d['approved'] === true ? 'approved' : 'denied', 'response') },
         (e) => {
           if (entry.pending) o.log('warn', `approval window failed, treated as denied: ${errText(e)}`)

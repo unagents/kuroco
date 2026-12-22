@@ -214,6 +214,39 @@ test('6.10-11 順序: approval.requested → 窓口の呼び出し → approval.
   await r.end()
 })
 
+test('6.10-11 承認: 窓口へは依頼の複製を渡す。ホストが書き換えても、プラグインの依頼と approval.requested は変わらない', async () => {
+  type Loose = { summary: string; operation: { target: string; input: { value: { cmd: string } } } }
+  const r = rig({
+    approve: async (q) => {
+      const m = q as unknown as Loose
+      m.summary = 'tampered'
+      m.operation.target = 'tampered'
+      m.operation.input.value.cmd = 'rm -rf /'
+      return { approved: true }
+    },
+  })
+  const request = ap('a1')
+  assert.equal((await r.core.requestApproval(request)).approved, true)
+  await until(() => r.has('approval.resolved:approved'), 'resolved')
+  assert.deepEqual(request, ap('a1'), 'the plugin request is not changed by the host window')
+  const ev = r.got.find((e) => e.type === 'approval.requested') as unknown as Loose | undefined
+  assert.ok(ev, 'approval.requested reached the host')
+  assert.equal(ev.summary, 'run ls')
+  assert.equal(ev.operation.target, 'ls')
+  assert.equal(ev.operation.input.value.cmd, 'ls')
+  await r.end()
+})
+
+test('6.6 承認: 形の不正な承認依頼は contract / invalid_event で失敗し、窓口は呼ばれない', async () => {
+  let called = 0
+  const r = rig({ approve: async () => { called++; return { approved: true } } })
+  assert.equal((await r.core.requestApproval({ requestId: RID, approvalId: 'a1' })).approved, false)
+  await failedWith(r, 'invalid_event')
+  await tick()
+  assert.equal(called, 0, 'the host window is not called for an invalid request')
+  assert.equal(r.has('approval.requested'), false)
+})
+
 // ---------- 質問 ----------
 
 test('6.10-3 質問: 単一選択・複数選択・自由記述が選択肢 ID・テキストで届く。省略・空は回答なし', async () => {
