@@ -82,7 +82,7 @@ await model.abort()
 
 ### 信頼の境界と、実行前の検証の限界
 - 信頼の前提: `agentsDir`・`manifestPath` と、その上位の dir へ書き込める主体は、全て信頼済みとして扱う。そこへ書ける主体は、入口や同梱 file の中身、台帳の entry を書き換えて、`createAgent` を呼ぶプロセスの権限で任意の code を実行させられる。SDK はこれを防がない
-- 所有者・権限: SDK は配置先・台帳・lock の所有者と権限を検査せず、変更もしない。`mkdir` で作る dir（`manifestPath` の上位、`agentsDir` とその下の作業用 dir、アーカイブの中の下位 dir）は呼び出したプロセスの umask に従う。配置先の `agentsDir/<sha256>/` 自体は `mkdtemp` で作った dir を rename した物で、umask に関係なく mode `0o700` になる（macOS の Node・Bun で実測）。台帳・lock・展開した file は mode `0o644` を指定して作る（umask でさらに絞られる）。他の利用者が書けない場所（既定の `~/.kuroco` の下など）に置き、その権限を保つのは利用側の責任。他の利用者が書ける dir の下には置かない
+- 所有者・権限: SDK は配置先・台帳・lock の所有者と権限を検査せず、変更もしない。`mkdir` で作る dir（`manifestPath` の上位、`agentsDir` とその下の作業用 dir、アーカイブの中の下位 dir）は呼び出したプロセスの umask に従う。配置先の `agentsDir/<sha256>/` 自体は `mkdtemp` で作った dir を rename した物で、mode は `0o700` から umask の分を落とした物になる（umask が所有者の bit を落とさなければ `0o700`。macOS の Node・Bun で umask 022 の時に実測。Windows は未確認）。台帳・lock・展開した file は mode `0o644` を指定して作る（umask でさらに絞られる）。他の利用者が書けない場所（既定の `~/.kuroco` の下など）に置き、その権限を保つのは利用側の責任。他の利用者が書ける dir の下には置かない
 - 実行前に行う検証: (1) `loadAgent` の時に、取得したアーカイブの実バイトの SHA-256 を照合する。(2) 展開の時に tar の entry を検査する（通常 file と dir だけ。link は拒否。件数・サイズの上限）。(3) `createAgent` の import の前に、台帳の entry が `agentsDir/<sha256>/` の下の通常 file で、途中に link が無い事を確かめる
 - 行わない検証: `createAgent` の時に、配置済みの file を再 hash しない。配置後の中身の書き換えは検出しない。dir 名の `<sha256>` はアーカイブの digest で、配置後の中身との一致を示さない
 - import の後の再検査は検出で、防止ではない: 検査から import までの間に入口が差し替えられた場合、差し替えられた code の最上位は import の時点で既に実行されている。再検査は、その時点で link・逸脱が残っていれば `load/entry_untrusted` で失敗にして生成関数を返さないだけで、実行済みの副作用は取り消さない。再検査の時点で元へ戻されていた差し替えは検出できない

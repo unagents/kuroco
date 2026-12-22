@@ -314,6 +314,7 @@ test('framework: 読み手がやめる・plugin が終わると、継続入力�
 test('framework: canUseTool は関数のまま渡り、承認・今後も許可（suggestions → updatedPermissions）・質問の答え（updatedInput.answers）・拒否を変えずに返す', async () => {
   const calls: unknown[] = []
   const rule = { type: 'addRules', rules: [{ toolName: 'Bash' }], behavior: 'allow' }
+  const suggestions = [rule]
   const canUseTool: CanUseTool = async (toolName, input, request) => {
     calls.push([toolName, input, request])
     if (toolName === 'AskUserQuestion') return { behavior: 'allow', updatedInput: { ...input, answers: { q1: 'a, b' } } }
@@ -331,8 +332,9 @@ test('framework: canUseTool は関数のまま渡り、承認・今後も許可�
       same = ask === canUseTool
       got = [
         await ask('AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }),
-        await ask('Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run', suggestions: [rule] }),
+        await ask('Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run', suggestions }),
         await ask('Write', {}, {}),
+        await ask('Bash', { command: 'pwd' }, { toolUseId: 't4' }),
       ]
       await context.messages('s').result({ type: 'success', finalText: 'ok' })
     },
@@ -345,11 +347,21 @@ test('framework: canUseTool は関数のまま渡り、承認・今後も許可�
     { behavior: 'allow', updatedInput: { questions: ['q1'], answers: { q1: 'a, b' } } },
     { behavior: 'allow', updatedPermissions: [rule] },
     { behavior: 'deny', message: 'no' },
+    { behavior: 'allow' },
   ])
+  // 候補は同じ参照のまま往復する（Framework は複製も凍結もしない）。候補が無い時は updatedPermissions を付けない
+  assert.equal((got[1] as { updatedPermissions?: unknown[] }).updatedPermissions === suggestions, true)
+  assert.equal(suggestions[0] === rule, true)
+  assert.equal(Object.isFrozen(suggestions), false)
+  assert.equal('updatedPermissions' in (got[3] as object), false)
+  // @ts-expect-error deny に updatedPermissions は無い（型で拒否）
+  const denyWithPermissions: Awaited<ReturnType<CanUseTool>> = { behavior: 'deny', message: 'no', updatedPermissions: [] }
+  void denyWithPermissions
   assert.deepEqual(calls, [
     ['AskUserQuestion', { questions: ['q1'] }, { toolUseId: 't1' }],
     ['Bash', { command: 'ls' }, { toolUseId: 't2', title: 'run', suggestions: [rule] }],
     ['Write', {}, {}],
+    ['Bash', { command: 'pwd' }, { toolUseId: 't4' }],
   ])
 })
 
