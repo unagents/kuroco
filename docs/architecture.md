@@ -1,6 +1,6 @@
 # Kuroco / Bantou エージェント実行境界（設計原則・確定）
 
-> 出典: [unagents/kuroco#18](https://github.com/unagents/kuroco/issues/18)（設計原則として確定済みの文章を、内容を変えずに配備した物）。契約と挙動の詳細は [仕様書](specification.md) を参照。具体的な I/F は、Bantou 側の外部契約の棚卸しの後に照合する。
+> 出典: [unagents/kuroco#18](https://github.com/unagents/kuroco/issues/18)（設計原則として確定済みの文章を、内容を変えずに配備した物）。契約と挙動の詳細は [仕様書](specification.md) を参照。
 
 ## 1. 目的
 エージェント実行を、利用側が個別のCLI、SDK、Native実装、出力形式を意識せずにプログラマブルに操作できる仕組みに置き換える。Kurocoは配布物ローダーや共通型だけではない。利用側にとってClaude SDK等の代替となる共通エージェントSDKであり、DIにより選択したエージェントを同じ操作体系で扱う実行基盤である。
