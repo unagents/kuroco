@@ -200,7 +200,7 @@ test('sdk: 継続入力、abort 後の続行、承認と拒否、resume、終端
   assert.equal((await next()).kind, 'status')
   await abort()
   const r1 = await next()
-  assert.ok(r1.kind === 'result' && r1.type === 'interrupted')
+  assert.ok(r1.kind === 'result' && r1.type === 'aborted')
   assert.equal(r1.sessionId, 'prev-1')
   input.push({ text: 'ask' })
   const t2 = await take(5)

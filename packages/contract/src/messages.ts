@@ -30,7 +30,7 @@ export type StatusBody = {
 export type ContextBody = {
   kind: 'context'; sessionId: string; totalTokens: number; percentage: number; windowTokens?: number; model?: string }
 export type ResultBody = {
-  kind: 'result'; sessionId: string; type: 'success' | 'error' | 'interrupted'
+  kind: 'result'; sessionId: string; type: 'success' | 'error' | 'aborted'
   finalText?: string; structuredOutput?: unknown; usage?: RunUsage; durationMs?: number; signal?: string | null; timedOut?: boolean
   error?: { code: RunErrorCode; message: string }; reason?: string }
 export type NoticeBody = {
@@ -111,7 +111,7 @@ const BODY: Readonly<Record<MessageKind, Fields>> = {
   },
   context: { totalTokens: R(amount), percentage: R(amount), windowTokens: O(amount), model: O(text) },
   result: {
-    type: R(oneOf('success', 'error', 'interrupted')), finalText: O(text), structuredOutput: O(any), usage: O(USAGE), durationMs: O(amount),
+    type: R(oneOf('success', 'error', 'aborted')), finalText: O(text), structuredOutput: O(any), usage: O(USAGE), durationMs: O(amount),
     signal: O(orNull(text)), timedOut: O(flag), error: O(RUN_ERROR), reason: O(text),
   },
   notice: { level: R(oneOf('info', 'warn', 'error')), code: R(id), text: R(text), toolUseId: O(id), agentId: O(id) },

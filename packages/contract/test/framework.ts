@@ -100,6 +100,21 @@ test('framework: 不正な message は拒否して流さない', async () => {
   assert.equal(validateMessage({ kind: 'other', sessionId: 's' }).ok, false)
 })
 
+test('messages: result.type は success / error / aborted だけを受け入れ、旧値 interrupted を拒否する', async () => {
+  for (const type of ['success', 'error', 'aborted']) assert.equal(validateMessage({ ...VALID.result, kind: 'result', sessionId: 's-1', type }).ok, true)
+  assert.equal(validateMessage({ ...VALID.result, kind: 'result', sessionId: 's-1', type: 'interrupted' }).ok, false)
+  let code = ''
+  const exp = defineModel(() => ({
+    async query(_input, context) { try { await call(context.messages('s-1'), 'result', { ...VALID.result, type: 'interrupted' }) } catch (e) { code = codeOf(e) } },
+    async abort() {},
+  }))
+  const got = await collect(exp({}).query({ prompt: 'x' }))
+  assert.equal(got.length, 0)
+  assert.equal(code, 'invalid_message')
+  // tool_result.outcome の interrupted は別の値域で、変えていない
+  assert.equal(validateMessage({ ...VALID.tool_result, kind: 'tool_result', sessionId: 's-1', outcome: 'interrupted' }).ok, true)
+})
+
 const echo = defineModel((options: Options) => {
   let aborted = false
   let wake: (() => void) | undefined
@@ -114,7 +129,7 @@ const echo = defineModel((options: Options) => {
         await out.status({ state: 'running' })
         if (text === 'wait' && !aborted) await new Promise<void>((r) => { wake = r })
         if (text === 'fail') throw new Error('boom')
-        if (aborted) { await out.result({ type: 'interrupted', reason: `aborts=${aborts}` }); continue }
+        if (aborted) { await out.result({ type: 'aborted', reason: `aborts=${aborts}` }); continue }
         await out.assistant_block({ messageId: 'm', index: 0, block: 'text', text: `${options.cwd ?? ''}|${text}` })
         await out.result({ type: 'success', finalText: text })
       }
@@ -132,7 +147,7 @@ test('framework: 継続入力、abort は現在のターンだけを止め、入
   assert.equal((await next()).kind, 'status')
   await abort()
   const r1 = await next()
-  assert.ok(r1.kind === 'result' && r1.type === 'interrupted')
+  assert.ok(r1.kind === 'result' && r1.type === 'aborted')
   assert.equal(r1.sessionId, 'prev-9')
   input.push({ text: 'again' })
   assert.equal((await next()).kind, 'status')
@@ -198,7 +213,7 @@ test('framework: 読み手が途中でやめたら現在のターンを止め、
         const out = context.messages('s')
         await out.status({ state: 'running' })
         await new Promise<void>((r) => { wake = r })
-        try { await out.result({ type: 'interrupted' }) } catch (e) { late = codeOf(e) }
+        try { await out.result({ type: 'aborted' }) } catch (e) { late = codeOf(e) }
         finished?.()
       },
       async abort() { aborts++; wake?.() },
@@ -404,7 +419,7 @@ test('framework: 同じターンで重なった abort()・return() は止める�
         void input
         await out.status({ state: 'running', model: 'x' })
         await new Promise<void>((r) => { gate.stop = r })
-        await out.result({ type: 'interrupted' })
+        await out.result({ type: 'aborted' })
       }
     },
     async abort() {

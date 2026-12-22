@@ -34,7 +34,7 @@ const make = (model) => defineModel((options) => {
         if (input.text === 'wait' && !aborted) await new Promise((resolve) => { wake = resolve })
         if (input.text === 'unsupported') await out.notice({ level: 'warn', code: 'unsupported', text: 'sandbox is not supported' })
         if (input.text === 'fail') throw new Error('boom from ' + TAG)
-        if (aborted) { await out.result({ type: 'interrupted' }); continue }
+        if (aborted) { await out.result({ type: 'aborted' }); continue }
         await out.assistant_block({ messageId: 'm' + turn, index: 0, block: 'text', text: [TAG, model, options.cwd ?? '', input.text].join('|') })
         await out.result({ type: 'success', finalText: input.text })
       }

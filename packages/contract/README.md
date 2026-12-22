@@ -66,6 +66,7 @@ export { a as 'Model A', a as 'Model A (alias)' }
 - `options` は深い複製を凍結した物が渡る（`canUseTool` は関数のまま）。plugin が入れ子の `env`・`mcpServers` を書き換えても、他の生成には伝わらない
 - `canUseTool(toolName, input, request)` の `request` は `{ toolUseId?, title?, suggestions? }`。答えは `{ behavior: 'allow', updatedInput?, updatedPermissions? }` か `{ behavior: 'deny', message }`。「今後も許可」は、実行先が示した候補（`request.suggestions`）を allow の `updatedPermissions` へ入れて返す。Framework は `suggestions`・`updatedPermissions` の中身を見ず、変えない。扱えない plugin は notice か失敗で明示する。`request` に signal は無い
 - `MessageWriter` は `user_message` / `assistant_block` / `tool_call` / `tool_result` / `task` / `status` / `context` / `result` / `notice` の 9 種。`query` の Promise の解決が出力 stream の終端、拒否は stream の失敗になる
+- `result` の `type` は `success` / `error` / `aborted` の 3 値。`abort()` で止めたターンは `aborted` で結ぶ（旧値 `interrupted` は検査で拒否する）。`abort()` が止めるのは現在のターンだけで、継続入力の次のターンはそのまま続けられる。`tool_result` の `outcome`（`denied` / `interrupted`）は別の値域で、変えていない
 - 利用側が出力 stream を読むのをやめると、実行中なら `abort` が呼ばれ、継続入力の iterator も終了する。以後の書き込みは `run/stream_closed`。同じターンで重なった `abort()` と読み止めは、plugin の `abort` を 1 回だけ呼ぶ（次のターン・次の `query` では改めて呼ばれる）
 - 公開 I/F に signal / interrupt は無い。止める手段は `abort()` だけ
 - 試験は `test/framework.ts`（`npm run test:node` / `npm run test:bun`）
