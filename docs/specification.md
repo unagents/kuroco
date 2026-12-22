@@ -59,7 +59,7 @@ Kuroco自体はホストとアダプタの開発／ビルド依存。公開前�
 全イベントは v1 と同じ `requestId`・`seq` を持つ。v2 のスキーマも未知の `type`・未知の項目を拒否する。
 
 - プラグインが出すイベントの `seq` は、プラグイン側の流れで 0 からの連番。runtime が連続性を検査する（v1 の `seq_gap` のまま）。
-- ホストへ渡す `seq` は runtime が振り直す。runtime が差し込むイベント（`approval.requested`、`*.resolved`）を含めて 0 からの連番になる。
+- ホストへ渡す `seq` は runtime が振り直す。runtime が差し込むイベント（`approval.requested`、`*.resolved`、`state: 'waiting_input'`、pending が 0 件へ戻った時の `state: 'running'`。6.5）を含めて 0 からの連番になる。
 
 ```ts
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue }
@@ -178,15 +178,16 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | pending | `interrupt`、`turn.ended`、終端、`close` | resolved | `*.resolved`（expired）。runtime が出し、`turn.ended`・`terminal` より前に渡す |
 | resolved | ホストの応答・回答 | resolved のまま | なし。承認の `approved: true` は捨て、質問は `question_expired` / `question_already_resolved` |
 
-- `approval.*` と `*.resolved`（質問の `answered` / `cancelled` を含む）は runtime が出す。ホスト向けの `seq` の振り直しと、`turn.ended` より前に渡す順序を runtime が保証するため。対話のイベントでプラグインが出せるのは `question.requested` と、`question.resolved` の `withdrawn` だけで、他を出した時は契約違反（6.6 の code 一覧）で run を失敗で終端する。
-- `state: 'waiting_input'` は runtime が出す（pending を持つのは runtime のため）。pending の要求が 0 件から 1 件以上になった時に出し、応答・取り下げ・中断で 0 件へ戻って run が続く時に `running` を出す。`turn.ended`・終端・`close` による失効では `running` を出さない。プラグインは `waiting_input` を出さず、出した時は契約違反（6.6 の code 一覧）。`turn.ended` で pending はすべて `expired` になるので、`turn.ended` の後は `idle`（6.2）。
+- `approval.*` と `*.resolved`（質問の `answered` / `cancelled` を含む）は runtime が出す。ホスト向けの `seq` の振り直しと、`turn.ended` より前に渡す順序を runtime が保証するため。対話のイベントでプラグインが出せるのは `question.requested` と、`question.resolved` の `withdrawn` だけで、他を出した時は契約違反（6.6 の code 一覧）で run を失敗で終端する。プラグインが出した `question.resolved` の `withdrawn` が、未知・解決済み・失効済みの要求を指す時も契約違反（`event_correlation_invalid`）。例: `interrupt` で runtime が `expired` にした直後の `withdrawn`。
+- 契約違反で run を終端する時も、pending の要求は `*.resolved`（expired）を先に渡してから、`terminal`（failed）を渡す。違反したイベント自体は渡さない。
+- `state: 'waiting_input'` は runtime が出す（pending を持つのは runtime のため）。pending の要求が 0 件から 1 件以上になった時に出し、応答・取り下げ・中断で 0 件へ戻って run が続く時に `running` を出す。`turn.ended`・終端・`close` による失効では `running` を出さない。プラグインは `waiting_input` を出さず、出した時は契約違反（6.6 の code 一覧）。pending が 1 件以上の間にプラグインが出した `state: 'running'` は、ホストへ渡さない（runtime の `waiting_input` を保つ）。pending が 0 件へ戻った時の `running` は runtime が出す。`turn.ended` で pending はすべて `expired` になるので、`turn.ended` の後は `idle`（6.2）。
 - 終端後・close 後は v1 と同じく何も渡さない。close 後の `answerQuestion` は 6.4 の表の順で返す。close より前に回答・取り消しで解決した要求は `question_already_resolved`、close で閉じた要求は `question_expired`。
 
 ### 6.6 どの層が検証するか
 | 層 | 受け持つこと |
 |---|---|
 | プラグイン | SDKイベントから共通型への変換。SDKへの応答の組み立て（許可／拒否、回答の形）。取得できない値を `known: false` にする。能力の宣言。ホストが応答できない対話の扱い（6.7） |
-| runtime | イベントのスキーマ（未知の type・項目の拒否）、プラグイン側の `seq` の検査とホスト向けの振り直し、ID の一意性と相関（block・call・task・要求）、承認窓口を包んだ要求の状態管理と `approval.*`・`*.resolved` の発行、`question.requested` と `answerQuestion` の検証、能力・契約版・`interaction` の起動前の照合、宣言と食い違うイベントの拒否 |
+| runtime | イベントのスキーマ（未知の type・項目の拒否）、プラグイン側の `seq` の検査とホスト向けの振り直し、ID の一意性と相関（block・call・task・要求）、承認窓口を包んだ要求の状態管理と `approval.*`・`*.resolved` の発行、`state: 'waiting_input'` と pending が 0 件へ戻った時の `state: 'running'` の発行、`question.requested` と `answerQuestion` の検証、能力・契約版・`interaction` の起動前の照合、宣言と食い違うイベントの拒否 |
 | ホスト | 承認の可否、`remember` などのポリシーの保存と適用、タイムアウトの長さ、画面と履歴 |
 
 契約違反の code 一覧。v2 で足す契約違反は、どれも v1 の失敗の分類 `contract`（新しい分類は足さない）で、runtime が run を失敗で終端する。違反したイベントはホストへ渡さない。未知の `type`・未知の項目と `seq` の不連続（`seq_gap`）は、v1 の code のまま。
@@ -198,7 +199,7 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | `question_request_invalid` | `question.requested` の質問 0 件、質問 ID の重複、選択型の選択肢 0 件、選択肢 ID の重複 | 6.4 |
 | `capability_violation` | 宣言した能力と食い違うイベントを出した（6.2 の表） | 6.2 |
 | `interaction_violation` | 応答できない対話を始めた（承認窓口を呼ばないと決めた条件で呼んだ、`question` が `none` または `interaction.question` が `false` で `question.requested` を出した） | 6.7 |
-| `event_correlation_invalid` | 相関の違反（確定後の `message.delta`、対応する `tool.called` の無い・2 回目の `tool.finished`、未出の `callId` を指す `parentCallId`） | 6.2 |
+| `event_correlation_invalid` | 相関の違反（確定後の `message.delta`、同じ `messageId`・`blockIndex` の重複した `message.block`、対応する `tool.called` の無い・2 回目の `tool.finished`、未出の `callId` を指す `parentCallId`、`started` より前の `task` の `updated` / `ended`、2 回目の `ended`、未知・解決済み・失効済みの要求を指す `question.resolved` の `withdrawn`） | 6.2・6.5 |
 
 ### 6.7 対応能力と契約版
 プラグインは manifest v2 で、v1 の `ModeCapability`（`id`・`send`）へモードごとに次を足して宣言する。
