@@ -1,0 +1,342 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, isAbsolute, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import {
+  ASSET_MANIFEST_FILE, IssueCollector, KurocoError, PLUGIN_ID_PATTERN, SHA256_PATTERN, VERSION_PATTERN,
+  checkAssetModels, checkOptions, isModelExport, isObject, isReservedName, validateAssetManifest,
+  type Model, type Options,
+} from '@kuroco/contract'
+import { isObj, type ResolveSourceAccess } from './config.js'
+import { checkHttpsUrl, errText, fetchAllowed } from './fetch.js'
+import { publishPack } from './publish.js'
+import { gunzipLimited, parseTar } from './tar.js'
+
+export type ModelKey = string
+export type ModelInfo = { key: string; value: string }
+export type AgentInfo = { models: readonly ModelInfo[]; defaultModel: ModelKey }
+/** key ごとの、options を束縛済みのモデル生成関数。 */
+export type AgentExports = Record<ModelKey, () => Model>
+
+/** 管理用 manifest とエージェントの配置先。どちらも絶対パス。省くと SDK の設定値。 */
+export interface PlacementOptions { manifestPath?: string; agentsDir?: string }
+
+export interface LoadAgentOptions extends PlacementOptions {
+  /** 配布アーカイブの SHA-256（小文字 16 進 64 桁）。アーカイブ URL を直接渡す時は必須。 */
+  sha256?: string
+  /** repo URL の時、リリースのどのアセットを使うかを名前で明示する。 */
+  asset?: string
+}
+
+export interface SdkLimits { maxReleaseBytes: number; maxArchiveBytes: number; maxExtractedBytes: number; maxEntries: number }
+
+export interface SdkConfig extends PlacementOptions {
+  /** 取得の可否と、その URL にだけ付ける認証ヘッダー・CA。既定は全て拒否。 */
+  resolveSourceAccess?: ResolveSourceAccess
+  /** repo URL から、現在のリリースを返す API の URL を作る。既定は GitHub の releases/latest。 */
+  resolveReleaseUrl?: (repoUrl: string) => string
+  limits?: Partial<SdkLimits>
+}
+
+export interface KurocoSDK {
+  /** 読み取り専用の照会。管理用 manifest を毎回読む（import はしない）。 */
+  readonly agents: Readonly<Record<string, AgentInfo>>
+  listAgents(): string[]
+  createAgent(name: string, options: Options): Promise<AgentExports>
+  loadAgent(url: string, options?: LoadAgentOptions): Promise<void>
+  removeAgent(name: string, placement?: PlacementOptions): Promise<void>
+  /** 初期設定の上書き。渡した項目だけを替える。 */
+  configure(config: SdkConfig): void
+}
+
+interface RegisteredAgent { source: string; version: string; sha256: string; entry: string; models: ModelInfo[]; defaultModel: string }
+interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess: ResolveSourceAccess; resolveReleaseUrl: (repoUrl: string) => string; limits: SdkLimits }
+
+const LIMIT_KEYS = ['maxReleaseBytes', 'maxArchiveBytes', 'maxExtractedBytes', 'maxEntries'] as const
+const NL = String.fromCharCode(10)
+const LOCK_WAIT_MS = 10000
+const LOCK_STALE_MS = 30000
+
+const bad = (code: string, m: string): KurocoError => new KurocoError('unsupported', code, m)
+const invalidRegistry = (m: string): KurocoError => new KurocoError('contract', 'invalid_registry', `management manifest: ${m}`)
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k)
+const isArchiveName = (s: string): boolean => s.endsWith('.tar.gz') || s.endsWith('.tgz')
+
+/** GitHub の repo URL から、現在のリリースを返す API の URL を作る。 */
+export function githubLatestReleaseUrl(repoUrl: string): string {
+  const u = new URL(repoUrl)
+  const seg = u.pathname.split('/').filter((s) => s !== '')
+  const repo = seg[1]?.endsWith('.git') ? seg[1].slice(0, -4) : seg[1]
+  if (u.hostname !== 'github.com' || seg.length !== 2 || seg[0] === undefined || repo === undefined || repo === '') {
+    throw bad('unsupported_source', 'url must be https://github.com/<owner>/<repo> or an archive URL (.tar.gz/.tgz); other hosts need resolveReleaseUrl')
+  }
+  return `https://api.github.com/repos/${seg[0]}/${repo}/releases/latest`
+}
+
+function keysOf(v: unknown, what: string, known: readonly string[]): Record<string, unknown> {
+  if (v === undefined) return {}
+  if (!isObj(v) || Array.isArray(v)) throw bad('invalid_config', `${what} must be an object`)
+  for (const k of Object.keys(v)) if (!known.includes(k)) throw bad('invalid_config', `unknown ${what} key: ${k}`)
+  return v
+}
+function absPath(v: unknown, what: string): string {
+  if (typeof v !== 'string' || !isAbsolute(v)) throw bad('invalid_config', `${what} must be an absolute path`)
+  return v
+}
+
+function parseRegistry(raw: string): Map<string, RegisteredAgent> {
+  let json: unknown
+  try { json = JSON.parse(raw) } catch { throw invalidRegistry('not valid JSON') }
+  if (!isObject(json) || json['schemaVersion'] !== 1 || !isObject(json['agents'])) throw invalidRegistry('schemaVersion 1 and agents are required')
+  const out = new Map<string, RegisteredAgent>()
+  for (const [name, v] of Object.entries(json['agents'])) {
+    if (!PLUGIN_ID_PATTERN.test(name) || isReservedName(name) || !isObject(v)) throw invalidRegistry(`invalid agent: ${name}`)
+    for (const k of Object.keys(v)) {
+      if (!['source', 'version', 'sha256', 'entry', 'models', 'defaultModel'].includes(k)) throw invalidRegistry(`${name}: unknown key ${k}`)
+    }
+    const m = checkAssetModels(new IssueCollector(), name, v)
+    const { source, version, sha256, entry } = v
+    if (m === undefined || typeof source !== 'string' || typeof version !== 'string' || !VERSION_PATTERN.test(version)
+      || typeof sha256 !== 'string' || !SHA256_PATTERN.test(sha256) || typeof entry !== 'string' || !isAbsolute(entry)) {
+      throw invalidRegistry(`invalid agent: ${name}`)
+    }
+    out.set(name, { source, version, sha256, entry, models: m.models, defaultModel: m.defaultModel })
+  }
+  return out
+}
+
+/** 管理用 manifest を読む。cache しない（登録・削除・別プロセスの更新の後に古い台帳を返さない）。無ければ空。 */
+function readRegistry(manifestPath: string): Map<string, RegisteredAgent> {
+  let raw: string
+  try { raw = readFileSync(manifestPath, 'utf8') } catch (e) {
+    if ((e as NodeJS.ErrnoException | null)?.code === 'ENOENT') return new Map()
+    throw new KurocoError('load', 'registry_unreadable', errText(e), { cause: e })
+  }
+  return parseRegistry(raw)
+}
+
+/** 一時 file へ書き切ってから rename で置き換える。 */
+function writeRegistry(manifestPath: string, reg: Map<string, RegisteredAgent>): void {
+  const agents: Record<string, RegisteredAgent> = {}
+  for (const name of [...reg.keys()].sort()) agents[name] = reg.get(name) as RegisteredAgent
+  const tmp = `${manifestPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, agents }, null, 2) + NL, { mode: 0o644, flag: 'wx' })
+    renameSync(tmp, manifestPath)
+  } catch (e) {
+    try { rmSync(tmp, { force: true }) } catch { /* 残っても台帳には影響しない */ }
+    throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
+  }
+}
+
+/** 台帳の読み→変更→書きを、他の登録・削除（別プロセスを含む）と直列にする。lock は dir の作成で取る。 */
+async function withLock<T>(manifestPath: string, fn: () => T): Promise<T> {
+  const lock = `${manifestPath}.lock`
+  try { mkdirSync(dirname(manifestPath), { recursive: true }) } catch (e) {
+    throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
+  }
+  const deadline = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try { mkdirSync(lock); break } catch (e) {
+      if ((e as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
+      // 落ちたプロセスが残した lock は、古ければ外す
+      try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) { rmdirSync(lock); continue } } catch { /* 他が外した。取り直す */ }
+      if (Date.now() > deadline) throw new KurocoError('fetch', 'registry_locked', 'management manifest is locked by another update')
+      await new Promise<void>((r) => { setTimeout(r, 20) })
+    }
+  }
+  try { return fn() } finally {
+    try { rmdirSync(lock) } catch { /* 古い lock として次の更新が外す */ }
+  }
+}
+
+interface ReleaseAsset { name: string; url: string; digest?: string }
+function parseRelease(buf: Buffer): ReleaseAsset[] {
+  let json: unknown
+  try { json = JSON.parse(buf.toString('utf8')) } catch { throw new KurocoError('contract', 'invalid_release', 'release is not valid JSON') }
+  const assets = isObj(json) ? json['assets'] : undefined
+  if (!Array.isArray(assets)) throw new KurocoError('contract', 'invalid_release', 'release has no assets')
+  const out: ReleaseAsset[] = []
+  for (const a of assets as unknown[]) {
+    if (!isObj(a)) continue
+    const name = a['name']
+    const url = a['browser_download_url']
+    const digest = a['digest']
+    if (typeof name !== 'string' || typeof url !== 'string') continue
+    out.push(typeof digest === 'string' ? { name, url, digest } : { name, url })
+  }
+  return out
+}
+
+function createSdk(): KurocoSDK {
+  let cfg: Config = {
+    manifestPath: join(homedir(), '.kuroco', 'agents.json'),
+    agentsDir: join(homedir(), '.kuroco', 'agents'),
+    resolveSourceAccess: () => ({ allowed: false }),
+    resolveReleaseUrl: githubLatestReleaseUrl,
+    limits: { maxReleaseBytes: 1 << 20, maxArchiveBytes: 256 * (1 << 20), maxExtractedBytes: 1024 * (1 << 20), maxEntries: 20000 },
+  }
+
+  function placement(c: Config, o: Record<string, unknown>): { manifestPath: string; agentsDir: string } {
+    return {
+      manifestPath: o['manifestPath'] === undefined ? c.manifestPath : absPath(o['manifestPath'], 'manifestPath'),
+      agentsDir: o['agentsDir'] === undefined ? c.agentsDir : absPath(o['agentsDir'], 'agentsDir'),
+    }
+  }
+
+  /** 取得元と digest の対応を決める。アーカイブ URL は digest の明示が要る。repo URL は現在のリリースから対象アセットを 1 つに決める。 */
+  async function resolveArchive(c: Config, source: URL, o: Record<string, unknown>): Promise<{ url: string; sha256: string }> {
+    const want = o['sha256']
+    if (want !== undefined && (typeof want !== 'string' || !SHA256_PATTERN.test(want))) throw bad('invalid_request', 'sha256 must be 64 lowercase hex')
+    const assetName = o['asset']
+    if (assetName !== undefined && typeof assetName !== 'string') throw bad('invalid_request', 'asset must be a string')
+    if (isArchiveName(source.pathname)) {
+      if (assetName !== undefined) throw bad('invalid_request', 'asset is only for a repo URL')
+      if (want === undefined) throw new KurocoError('integrity', 'digest_required', 'sha256 is required for an archive URL')
+      return { url: source.href, sha256: want }
+    }
+    const releaseUrl = c.resolveReleaseUrl(source.href)
+    if (typeof releaseUrl !== 'string') throw bad('invalid_config', 'resolveReleaseUrl must return a string')
+    const body = await fetchAllowed(releaseUrl, c.resolveSourceAccess, c.limits.maxReleaseBytes,
+      () => new KurocoError('fetch', 'release_too_large', 'release description exceeds size limit'))
+    const archives = parseRelease(body).filter((a) => isArchiveName(a.name))
+    const token = `${process.platform}-${process.arch}`
+    const picked = assetName !== undefined ? archives.filter((a) => a.name === assetName) : archives.filter((a) => a.name.includes(token))
+    if (picked.length === 0) {
+      throw bad('asset_not_found', assetName !== undefined ? `release has no asset named ${assetName}` : `release has no archive for ${token}; name one with the asset option`)
+    }
+    const one = picked[0]
+    if (picked.length > 1 || one === undefined) throw bad('asset_ambiguous', `release has ${picked.length} archives for ${token}; name one with the asset option`)
+    const listed = one.digest !== undefined && one.digest.startsWith('sha256:') ? one.digest.slice(7) : undefined
+    if (listed !== undefined && !SHA256_PATTERN.test(listed)) throw new KurocoError('contract', 'invalid_release', 'asset digest is not a SHA-256')
+    if (want !== undefined && listed !== undefined && want !== listed) throw new KurocoError('integrity', 'digest_mismatch', 'sha256 differs from the digest of the release asset')
+    const sha256 = want ?? listed
+    if (sha256 === undefined) throw new KurocoError('integrity', 'digest_required', 'the release asset has no digest; pass sha256')
+    return { url: one.url, sha256 }
+  }
+
+  function infoOf(a: RegisteredAgent): AgentInfo {
+    return Object.freeze({ models: Object.freeze(a.models.map((m) => Object.freeze({ ...m }))), defaultModel: a.defaultModel })
+  }
+
+  const sdk: KurocoSDK = {
+    get agents(): Readonly<Record<string, AgentInfo>> {
+      const out = Object.create(null) as Record<string, AgentInfo>
+      for (const [name, a] of readRegistry(cfg.manifestPath)) out[name] = infoOf(a)
+      return Object.freeze(out)
+    },
+
+    listAgents(): string[] {
+      return [...readRegistry(cfg.manifestPath).keys()].sort()
+    },
+
+    /** 入口を動的 import し、manifest の各モデルの named export を検査して、options を束縛した生成関数を返す。 */
+    async createAgent(name: string, options: Options): Promise<AgentExports> {
+      const c = cfg
+      if (typeof name !== 'string') throw bad('invalid_request', 'agent name must be a string')
+      const bound = checkOptions(options)
+      const a = readRegistry(c.manifestPath).get(name)
+      if (a === undefined) throw bad('unknown_agent', `agent is not registered: ${name}`)
+      let mod: Record<string, unknown>
+      try { mod = await import(pathToFileURL(a.entry).href) as Record<string, unknown> } catch (e) {
+        throw new KurocoError('load', 'import_failed', errText(e), { cause: e })
+      }
+      const out = Object.create(null) as AgentExports
+      for (const m of a.models) {
+        // export は key の名前を先に、無ければ value（実モデル名）の名前で探す。別名は同じ export を共有できる
+        const exp = hasOwn(mod, m.key) ? mod[m.key] : hasOwn(mod, m.value) ? mod[m.value] : undefined
+        if (!isModelExport(exp)) {
+          throw new KurocoError('contract', 'invalid_export', `${name}: the export for model ${JSON.stringify(m.key)} is missing or was not created with defineModel`)
+        }
+        out[m.key] = () => exp(bound)
+      }
+      return Object.freeze(out)
+    },
+
+    /** 取得 → 実バイトの検証 → 展開物の検査 → 配置 → 管理用 manifest への merge。plugin のコードは import しない。 */
+    async loadAgent(url: string, options?: LoadAgentOptions): Promise<void> {
+      const c = cfg
+      const o = keysOf(options, 'loadAgent option', ['manifestPath', 'agentsDir', 'sha256', 'asset'])
+      const place = placement(c, o)
+      if (typeof url !== 'string') throw bad('invalid_request', 'url must be a string')
+      const src = checkHttpsUrl(url)
+      if (src.hash !== '' || src.search !== '') throw bad('invalid_request', 'query and fragment in url are not allowed')
+      const source = src.href
+      const archive = await resolveArchive(c, src, o)
+      const buf = await fetchAllowed(archive.url, c.resolveSourceAccess, c.limits.maxArchiveBytes,
+        () => new KurocoError('fetch', 'archive_too_large', 'archive exceeds size limit'))
+      if (createHash('sha256').update(buf).digest('hex') !== archive.sha256) throw new KurocoError('integrity', 'sha256_mismatch', 'archive SHA-256 mismatch')
+      const tar = await gunzipLimited(buf, c.limits.maxExtractedBytes + c.limits.maxEntries * 1024 + 20480)
+      const files = parseTar(tar, c.limits)
+      const byPath = new Map(files.map((f) => [f.path, f.data]))
+      const rawManifest = byPath.get(ASSET_MANIFEST_FILE)
+      if (rawManifest === undefined) throw new KurocoError('contract', 'manifest_missing', `${ASSET_MANIFEST_FILE} not found in the asset`)
+      let json: unknown
+      try { json = JSON.parse(rawManifest.toString('utf8')) } catch { throw new KurocoError('contract', 'invalid_manifest', `${ASSET_MANIFEST_FILE} is not valid JSON`) }
+      const v = validateAssetManifest(json)
+      if (!v.ok) throw new KurocoError('contract', 'invalid_manifest', v.issues.map((i) => `${i.path}:${i.code}`).join(', '))
+      const manifest = v.value
+      const names = Object.keys(manifest.agents)
+      for (const name of names) {
+        if (!byPath.has((manifest.agents[name] as { entry: string }).entry)) throw new KurocoError('contract', 'entrypoint_missing', `entry not found for ${name}`)
+      }
+      // 配置先は digest ごと。更新しても、実行中のセッションが参照している前の版の file は残る
+      const dir = join(place.agentsDir, archive.sha256)
+      const placed = (): boolean => files.every((f) => { try { return readFileSync(join(dir, f.path)).equals(f.data) } catch { return false } })
+      const exists = existsSync(dir)
+      if (!(exists && placed())) publishPack(place.agentsDir, files, dir, exists, placed)
+      await withLock(place.manifestPath, () => {
+        const reg = readRegistry(place.manifestPath)
+        for (const name of names) {
+          const cur = reg.get(name)
+          if (cur !== undefined && cur.source !== source) {
+            throw bad('agent_name_taken', `agent name ${name} is already registered from another source`)
+          }
+        }
+        // 同じ配布元の更新: 新しいアセットに無くなったエージェントは台帳から外す
+        for (const [name, cur] of reg) if (cur.source === source && !hasOwn(manifest.agents, name)) reg.delete(name)
+        for (const name of names) {
+          const a = manifest.agents[name] as { entry: string; models: ModelInfo[]; defaultModel: string }
+          reg.set(name, { source, version: manifest.version, sha256: archive.sha256, entry: join(dir, a.entry), models: a.models, defaultModel: a.defaultModel })
+        }
+        writeRegistry(place.manifestPath, reg)
+      })
+    },
+
+    /** 台帳から定義を消す。配置済みの file は消さない（同じアセットの他のエージェントと、実行中のセッションが使う）。 */
+    async removeAgent(name: string, options?: PlacementOptions): Promise<void> {
+      const place = placement(cfg, keysOf(options, 'removeAgent option', ['manifestPath', 'agentsDir']))
+      if (typeof name !== 'string') throw bad('invalid_request', 'agent name must be a string')
+      await withLock(place.manifestPath, () => {
+        const reg = readRegistry(place.manifestPath)
+        if (!reg.delete(name)) throw bad('unknown_agent', `agent is not registered: ${name}`)
+        writeRegistry(place.manifestPath, reg)
+      })
+    },
+
+    configure(config: SdkConfig): void {
+      const o = keysOf(config, 'config', ['manifestPath', 'agentsDir', 'resolveSourceAccess', 'resolveReleaseUrl', 'limits'])
+      const next: Config = { ...cfg, ...placement(cfg, o), limits: { ...cfg.limits } }
+      for (const k of ['resolveSourceAccess', 'resolveReleaseUrl'] as const) {
+        const f = o[k]
+        if (f === undefined) continue
+        if (typeof f !== 'function') throw bad('invalid_config', `${k} must be a function`)
+        if (k === 'resolveSourceAccess') next.resolveSourceAccess = f as ResolveSourceAccess
+        else next.resolveReleaseUrl = f as (repoUrl: string) => string
+      }
+      const limits = keysOf(o['limits'], 'limits', LIMIT_KEYS)
+      for (const k of LIMIT_KEYS) {
+        const n = limits[k]
+        if (n === undefined) continue
+        if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) throw bad('invalid_config', `limits.${k} must be a finite positive integer`)
+        next.limits[k] = n
+      }
+      cfg = next
+    },
+  }
+  return Object.freeze(sdk)
+}
+
+/** 利用側の入口（singleton）。import しただけでは通信も plugin のコードの実行もしない。 */
+export const kuroco: KurocoSDK = createSdk()

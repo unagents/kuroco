@@ -1,0 +1,250 @@
+import assert from 'node:assert/strict'
+import {
+  MESSAGE_KINDS, defineModel, isModelExport, validateAssetManifest, validateMessage,
+  type Message, type MessageWriter, type Options, type PromptInput,
+} from '../src/index.js'
+import { runAll, test } from './harness.js'
+
+const collect = async (it: AsyncIterable<Message>): Promise<Message[]> => { const out: Message[] = []; for await (const m of it) out.push(m); return out }
+const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'KurocoError' ? String((e as { code?: unknown }).code) : `not a KurocoError: ${String(e)}`)
+async function rejects(run: () => unknown, code: string): Promise<void> {
+  let err: unknown
+  let threw = false
+  try { await run() } catch (e) { err = e; threw = true }
+  assert.ok(threw, `expected ${code}, but nothing was thrown`)
+  assert.equal(codeOf(err), code)
+}
+const call = (w: MessageWriter, kind: string, body: unknown): Promise<void> => (w as unknown as Record<string, (b: unknown) => Promise<void>>)[kind]!(body)
+function channel<T>(): AsyncIterable<T> & { push(v: T): void; close(): void } {
+  const items: T[] = []
+  let closed = false
+  let wake: (() => void) | undefined
+  return {
+    push(v: T) { items.push(v); wake?.() },
+    close() { closed = true; wake?.() },
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        if (items.length > 0) { yield items.shift() as T; continue }
+        if (closed) return
+        await new Promise<void>((r) => { wake = r })
+      }
+    },
+  }
+}
+
+const VALID: Record<string, Record<string, unknown>> = {
+  user_message: { text: 'hi', from: { kind: 'web', id: 'c1' }, queued: false, attachments: [{ id: 'a1', name: 'f.txt' }] },
+  assistant_block: { messageId: 'm1', index: 0, block: 'thinking', text: 'hmm', thinkingTokens: 3 },
+  tool_call: { toolUseId: 't1', name: 'Bash', input: { command: 'ls' } },
+  tool_result: { toolUseId: 't1', content: null, isError: false, backgrounded: true },
+  task: { taskId: 'k1', phase: 'started', summary: 's' },
+  status: { state: 'waiting_ask', permissionMode: 'default', record: true },
+  context: { totalTokens: 10, percentage: 1.5, windowTokens: 200000 },
+  result: { type: 'error', error: { code: 'E_X', message: 'm' }, usage: { contextTokens: null, contextWindow: 200000 }, signal: null },
+  notice: { level: 'info', code: 'c', text: 't' },
+}
+const INVALID: Record<string, unknown[]> = {
+  user_message: [{ text: 'hi', queued: false }, { text: 1, from: { kind: 'web' }, queued: false }, { text: 'hi', from: {}, queued: false }, { text: 'hi', from: { kind: 'web' }, queued: false, attachments: [{}] }],
+  assistant_block: [{ messageId: '', index: 0, block: 'text', text: '' }, { messageId: 'm', index: -1, block: 'text', text: '' }, { messageId: 'm', index: 0, block: 'image', text: '' }, { messageId: 'm', index: 0, block: 'text' }],
+  tool_call: [{ toolUseId: 't', name: 'Bash' }, { toolUseId: 't', name: '', input: {} }],
+  tool_result: [{ toolUseId: 't', content: 'x' }, { toolUseId: 't', content: 'x', isError: false, outcome: 'timeout' }, { toolUseId: 't', content: 'x', isError: false, backgrounded: false }],
+  task: [{ taskId: 'k', phase: 'done' }, { phase: 'started' }],
+  status: [{ state: 'busy' }, { state: 'running', cause: 'input' }, {}],
+  context: [{ totalTokens: -1, percentage: 0 }, { totalTokens: 1 }],
+  result: [{ type: 'ok' }, { type: 'error', error: { code: '', message: 'm' } }, { type: 'success', usage: { contextTokens: 1 } }, { type: 'success', finalText: 1 }],
+  notice: [{ level: 'fatal', code: 'c', text: 't' }, { level: 'info', code: '', text: 't' }],
+}
+
+test('framework: defineModel の export だけが印を持つ', () => {
+  const exp = defineModel(() => ({ async query() {}, async abort() {} }))
+  assert.equal(isModelExport(exp), true)
+  assert.equal(isModelExport((): unknown => ({ query() {}, abort() {} })), false)
+  assert.equal(isModelExport(undefined), false)
+  assert.equal(isModelExport({}), false)
+})
+
+test('framework: 9 種を kind・sessionId 付きで順に流し、query の解決で終端する', async () => {
+  const exp = defineModel(() => ({
+    async query(_input, context) { const out = context.messages('s-1'); for (const k of MESSAGE_KINDS) await call(out, k, VALID[k]) },
+    async abort() {},
+  }))
+  const got = await collect(exp({}).query({ prompt: 'x' }))
+  assert.deepEqual(got.map((m) => m.kind), [...MESSAGE_KINDS])
+  for (const m of got) {
+    assert.deepEqual(m, { ...VALID[m.kind], kind: m.kind, sessionId: 's-1' })
+    assert.equal(validateMessage(m).ok, true)
+    assert.equal(Object.isFrozen(m), true)
+  }
+})
+
+test('framework: 不正な message は拒否して流さない', async () => {
+  const codes: string[] = []
+  let tried = 0
+  const exp = defineModel(() => ({
+    async query(_input, context) {
+      const out = context.messages('s-1')
+      for (const k of MESSAGE_KINDS) {
+        const bads: unknown[] = [...(INVALID[k] ?? []), { ...VALID[k], kind: k }, { ...VALID[k], sessionId: 'x' }, { ...VALID[k], extra: 1 }, null, 'text']
+        for (const b of bads) { tried++; try { await call(out, k, b) } catch (e) { codes.push(codeOf(e)) } }
+      }
+      try { context.messages('') } catch (e) { codes.push(codeOf(e)) }
+    },
+    async abort() {},
+  }))
+  const got = await collect(exp({}).query({ prompt: 'x' }))
+  assert.equal(got.length, 0)
+  assert.ok(tried >= 9 * 7)
+  assert.equal(codes.filter((c) => c === 'invalid_message').length, tried)
+  assert.equal(codes[codes.length - 1], 'invalid_session_id')
+  for (const k of MESSAGE_KINDS) assert.equal(validateMessage({ ...VALID[k], kind: k }).ok, false)
+  assert.equal(validateMessage({ kind: 'other', sessionId: 's' }).ok, false)
+})
+
+const echo = defineModel((options: Options) => {
+  let aborted = false
+  let wake: (() => void) | undefined
+  let aborts = 0
+  return {
+    async query({ prompt }, context) {
+      const out = context.messages(options.resume ?? options.sessionId ?? 's-echo')
+      const inputs: AsyncIterable<PromptInput> | PromptInput[] = typeof prompt === 'string' ? [{ text: prompt }] : prompt
+      for await (const input of inputs) {
+        aborted = false
+        await out.status({ state: 'running' })
+        if (input.text === 'wait' && !aborted) await new Promise<void>((r) => { wake = r })
+        if (input.text === 'fail') throw new Error('boom')
+        if (aborted) { await out.result({ type: 'interrupted', reason: `aborts=${aborts}` }); continue }
+        await out.assistant_block({ messageId: 'm', index: 0, block: 'text', text: `${options.cwd ?? ''}|${input.text}` })
+        await out.result({ type: 'success', finalText: input.text })
+      }
+    },
+    async abort() { aborts++; aborted = true; const w = wake; wake = undefined; w?.() },
+  }
+})
+
+test('framework: 継続入力、abort は現在のターンだけを止め、入力を閉じると終端する', async () => {
+  const input = channel<PromptInput>()
+  const { query, abort } = echo({ resume: 'prev-9' })
+  const it = query({ prompt: input })[Symbol.asyncIterator]()
+  const next = async (): Promise<Message> => { const r = await it.next(); assert.equal(r.done, false); return r.value as Message }
+  input.push({ text: 'wait' })
+  assert.equal((await next()).kind, 'status')
+  await abort()
+  const r1 = await next()
+  assert.ok(r1.kind === 'result' && r1.type === 'interrupted')
+  assert.equal(r1.sessionId, 'prev-9')
+  input.push({ text: 'again' })
+  assert.equal((await next()).kind, 'status')
+  const b = await next()
+  assert.ok(b.kind === 'assistant_block' && b.text === '|again')
+  const r2 = await next()
+  assert.ok(r2.kind === 'result' && r2.type === 'success')
+  input.close()
+  assert.equal((await it.next()).done, true)
+  assert.equal((await it.next()).done, true)
+})
+
+test('framework: options は生成ごとに独立し、後からの変更を受けない', async () => {
+  const o1: Options = { cwd: '/one' }
+  const m1 = echo(o1)
+  const m2 = echo({ cwd: '/two' })
+  o1.cwd = '/changed'
+  const [a, b] = await Promise.all([collect(m1.query({ prompt: 'p1' })), collect(m2.query({ prompt: 'p2' }))])
+  assert.deepEqual(a.flatMap((m) => (m.kind === 'assistant_block' ? [m.text] : [])), ['/one|p1'])
+  assert.deepEqual(b.flatMap((m) => (m.kind === 'assistant_block' ? [m.text] : [])), ['/two|p2'])
+})
+
+test('framework: plugin の失敗は、流した message の後で stream の失敗になる', async () => {
+  const it = echo({}).query({ prompt: 'fail' })[Symbol.asyncIterator]()
+  const first = await it.next()
+  assert.ok(first.done === false && first.value.kind === 'status')
+  await rejects(() => it.next(), 'plugin_failed')
+  assert.equal((await it.next()).done, true)
+})
+
+test('framework: 終端の後の書き込み・実行中の二重 query・二重の読み取りを拒否する', async () => {
+  let writer: MessageWriter | undefined
+  let release: (() => void) | undefined
+  const exp = defineModel(() => ({
+    async query(_input, context) { writer = context.messages('s'); await new Promise<void>((r) => { release = r }) },
+    async abort() {},
+  }))
+  const model = exp({})
+  const stream = model.query({ prompt: 'x' })
+  await rejects(() => model.query({ prompt: 'y' }), 'query_active')
+  const pending = collect(stream)
+  await rejects(() => stream[Symbol.asyncIterator](), 'stream_taken')
+  await new Promise<void>((r) => { setTimeout(r, 5) })
+  release?.()
+  assert.deepEqual(await pending, [])
+  await rejects(() => (writer as MessageWriter).notice({ level: 'info', code: 'c', text: 't' }), 'stream_closed')
+  release = undefined
+  const again = collect(model.query({ prompt: 'z' }))
+  await new Promise<void>((r) => { setTimeout(r, 5) })
+  ;(release as (() => void) | undefined)?.()
+  assert.deepEqual(await again, [])
+})
+
+test('framework: 読み手が途中でやめたら現在のターンを止め、以後の書き込みを拒否する', async () => {
+  let aborts = 0
+  let late = ''
+  let finished: (() => void) | undefined
+  const end = new Promise<void>((r) => { finished = r })
+  const exp = defineModel(() => {
+    let wake: (() => void) | undefined
+    return {
+      async query(_input, context) {
+        const out = context.messages('s')
+        await out.status({ state: 'running' })
+        await new Promise<void>((r) => { wake = r })
+        try { await out.result({ type: 'interrupted' }) } catch (e) { late = codeOf(e) }
+        finished?.()
+      },
+      async abort() { aborts++; wake?.() },
+    }
+  })
+  for await (const m of exp({}).query({ prompt: 'x' })) { assert.equal(m.kind, 'status'); break }
+  await end
+  assert.equal(aborts, 1)
+  assert.equal(late, 'stream_closed')
+})
+
+test('framework: 不正な options・入力・定義を拒否する', async () => {
+  await rejects(() => echo({ model: 'x' } as unknown as Options), 'invalid_options')
+  await rejects(() => echo(null as unknown as Options), 'invalid_options')
+  await rejects(() => echo({ canUseTool: 1 } as unknown as Options), 'invalid_options')
+  await rejects(() => echo({}).query({ prompt: 1 } as unknown as { prompt: string }), 'invalid_request')
+  await rejects(() => defineModel(1 as unknown as () => never), 'invalid_definition')
+  await rejects(() => defineModel(() => ({}) as never)({}), 'invalid_implementation')
+  await rejects(() => defineModel(() => { throw new Error('x') })({}), 'create_failed')
+})
+
+test('asset manifest: 正本の例を受け入れ、不正を拒否する', () => {
+  const good = {
+    version: '1.0.0',
+    agents: {
+      'agent-a': { entry: './agent-a.mjs', models: [{ key: 'Model A', value: 'model-a' }, { key: 'Model A (alias)', value: 'model-a' }], defaultModel: 'Model A' },
+      'agent-b': { entry: './agent-b.mjs', models: [{ key: 'Model B', value: 'model-b' }], defaultModel: 'Model B' },
+    },
+  }
+  const v = validateAssetManifest(good)
+  assert.ok(v.ok)
+  assert.equal(v.value.agents['agent-a']?.entry, 'agent-a.mjs')
+  assert.equal(v.value.agents['agent-a']?.models.length, 2)
+  const a = good.agents['agent-a']
+  const bads: unknown[] = [
+    null, {}, { ...good, version: 'v1' }, { ...good, agents: {} }, { ...good, extra: 1 },
+    { ...good, agents: { 'Agent-A': a } }, { ...good, agents: { then: a } }, { ...good, agents: { constructor: a } },
+    { ...good, agents: { x: { ...a, entry: '../x.mjs' } } }, { ...good, agents: { x: { ...a, entry: '/abs/x.mjs' } } }, { ...good, agents: { x: { ...a, entry: 'x.txt' } } },
+    { ...good, agents: { x: { ...a, models: [] } } }, { ...good, agents: { x: { ...a, defaultModel: 'none' } } },
+    { ...good, agents: { x: { ...a, models: [{ key: 'then', value: 'v' }], defaultModel: 'then' } } },
+    { ...good, agents: { x: { ...a, models: [{ key: 'K', value: 'v' }, { key: 'K', value: 'w' }], defaultModel: 'K' } } },
+    { ...good, agents: { x: { ...a, models: [{ key: ' K', value: 'v' }], defaultModel: ' K' } } },
+    { ...good, agents: { x: { ...a, models: [{ key: 'K', value: '' }], defaultModel: 'K' } } },
+    { ...good, agents: { x: { ...a, settings: {} } } },
+  ]
+  for (const [i, b] of bads.entries()) assert.equal(validateAssetManifest(b).ok, false, `case ${i}`)
+})
+
+const failed = await runAll()
+process.exit(typeof failed === 'number' && failed > 0 ? 1 : 0)

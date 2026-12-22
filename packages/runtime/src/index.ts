@@ -395,3 +395,7 @@ export function createKuroco(options: KurocoOptions): Kuroco {
   }
   return kuroco
 }
+
+export { githubLatestReleaseUrl, kuroco } from './sdk.js'
+export type { AgentExports, AgentInfo, KurocoSDK, LoadAgentOptions, ModelKey, PlacementOptions, SdkConfig, SdkLimits } from './sdk.js'
+export type { ModelInfo as AgentModelInfo } from './sdk.js'
