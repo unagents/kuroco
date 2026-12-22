@@ -47,10 +47,46 @@ const MUTATIONS = [
     make: (s) => `${s} void loadPlugin(p, m).catch(() => {});`,
     expectFail: 'createAgent: no plugin code',
   },
+  {
+    name: 'v2: 承認窓口の応答を常に approved として扱う',
+    file: 'run2.js',
+    at: /d\['approved'\] === true \? 'approved' : 'denied'/,
+    make: () => `'approved'`,
+    expectFail: 'v2 approval denied: the operation is not executed and tool.finished is denied',
+  },
+  {
+    name: 'v2: プラグインが出した禁止イベントを契約違反にしない',
+    file: 'run2.js',
+    at: /violation\('plugin_event_forbidden',/,
+    make: () => `void ('plugin_event_forbidden',`,
+    expectFail: 'v2 plugin-emitted state waiting_input ends the run as contract / plugin_event_forbidden',
+  },
+  {
+    name: 'v2: runtime が差し込むイベントで seq を進めない',
+    file: 'run2.js',
+    at: /\.\.\.body, requestId, seq: hostSeq\+\+/,
+    make: (s) => s.replace('hostSeq++', 'hostSeq'),
+    expectFail: 'v2 claude-like: one consumer shows text / tool / context, the approved operation runs once, host seq is contiguous',
+  },
+  {
+    name: 'v2: 起動前の照合の失敗を無視して起動へ進む',
+    at: /if \(!neg\.ok\)/,
+    make: () => `if (false)`,
+    expectFail: 'v2 start negotiation (6.10-12): createAgent -> start without hostContractVersions fails as unsupported / host_contract_unsupported before any plugin code',
+  },
 ]
 
 if (!existsSync(SOURCE)) { console.error(`FAILED: ${SOURCE} が無い（先に npm run build）`); process.exit(1) }
 const original = readFileSync(SOURCE, 'utf8')
+// 変異ごとの対象 file（mu.file。dist/src の直下。省略時は index.js）の、変異前の中身
+const sourceOf = (f) => join(ROOT, 'packages', 'runtime', 'dist', 'src', f ?? 'index.js')
+const originals = new Map([['index.js', original]])
+for (const mu of MUTATIONS) {
+  const f = mu.file ?? 'index.js'
+  if (originals.has(f)) continue
+  if (!existsSync(sourceOf(f))) { console.error(`FAILED: ${sourceOf(f)} が無い（先に npm run build）`); process.exit(1) }
+  originals.set(f, readFileSync(sourceOf(f), 'utf8'))
+}
 const TMP = realpathSync(mkdtempSync(join(tmpdir(), 'kuroco-mutation-')))
 // 受入とその子孫が作る一時ファイルもここに入れる（途中で止めても TMP ごと消える）
 const CHILD_TMP = join(TMP, 'tmp')
@@ -90,7 +126,7 @@ for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) 
 }
 
 // mutatedIndex を渡すと、受入が入れた runtime の写しの index.js をそのファイルで差し替えて実行する
-function runAcceptance(mutatedIndex) {
+function runAcceptance(mutatedIndex, fileName) {
   // 中断の処理が始まった後は、新しい受入を始めない
   if (interrupted) return new Promise(() => {})
   return new Promise((res) => {
@@ -98,7 +134,9 @@ function runAcceptance(mutatedIndex) {
     const env = { ...process.env, KUROCO_ACCEPT_ART: art, TMPDIR: CHILD_TMP, TMP: CHILD_TMP, TEMP: CHILD_TMP }
     delete env.KUROCO_ACCEPT_RUNTIME_INDEX
     delete env.KUROCO_ACCEPT_KEEP
+    delete env.KUROCO_ACCEPT_RUNTIME_FILE
     if (mutatedIndex) env.KUROCO_ACCEPT_RUNTIME_INDEX = mutatedIndex
+    if (mutatedIndex && fileName) env.KUROCO_ACCEPT_RUNTIME_FILE = fileName
     const c = spawn(process.execPath, ['acceptance/run.mjs'], { cwd: ROOT, env, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] })
     current = c
     let out = ''
@@ -148,16 +186,17 @@ try {
   if (!baseOk) { ok = false; console.log(base.tail) }
 
   for (const [i, mu] of MUTATIONS.entries()) {
-    const hits = original.match(new RegExp(mu.at.source, 'g')) ?? []
+    const src = originals.get(mu.file ?? 'index.js')
+    const hits = src.match(new RegExp(mu.at.source, 'g')) ?? []
     if (hits.length !== 1) {
       ok = false
       console.log(`mutation「${mu.name}」: FAIL 差し込む場所が ${hits.length} か所（ちょうど 1 か所が要る）`)
       continue
     }
-    const mutated = original.replace(mu.at, (s) => mu.make(s))
+    const mutated = src.replace(mu.at, (s) => mu.make(s))
     const file = join(TMP, `index-mutated-${i}.js`)
     writeFileSync(file, mutated)
-    const r = await runAcceptance(file)
+    const r = await runAcceptance(file, mu.file)
     // 受入が写しをこの中身で差し替えたという記録（結果ファイル）と、候補アーカイブが変異なしの時と同じである事。
     // 記録は「差し替えた」事までで、ホストがその写しを読んだ証明ではない。読んだ事は、該当の検査が落ちる事で確かめる
     const applied = r.result?.runtimeIndexOverride?.sha256 === sha(mutated)
@@ -178,7 +217,7 @@ try {
   killTree(current)
   removeTmp()
 }
-const untouched = readFileSync(SOURCE, 'utf8') === original
+const untouched = [...originals].every(([f, s]) => readFileSync(sourceOf(f), 'utf8') === s)
 console.log(`build 出力は未変更: ${untouched ? 'ok' : 'FAIL'}`)
 if (!untouched) ok = false
 // 実際に存在しない事を確かめる

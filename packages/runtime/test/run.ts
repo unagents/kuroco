@@ -1348,6 +1348,37 @@ test('publish retry: gives up with fetch/store_write_failed after a bounded numb
   assert.deepEqual(f.tmpLeft(), [])
 })
 
-const failed = await runAll()
+// 仕様 §6.10 ケース 1 ほか: v1 のプラグインを、v2 を扱える runtime・ホストの実経路（createAgent → start）で動かす
+test('6.10-1 v1 plugin through createAgent: Yes/No approval is the same with and without hostContractVersions [1, 2]; the handle is contract 1 and answerQuestion is question_unsupported; a host that reads only [2] gets host_contract_unsupported without the plugin being asked', async () => {
+  const run = async (extra: Record<string, unknown>, approved: boolean) => {
+    const asked: string[] = []
+    const hostDeps: HostDeps = { log: () => {}, requestApproval: async (r) => { asked.push(r.approvalId); return { approved } } }
+    const a = await agentFor(setup(), '2.0.0', 'synthetic-alpha', hostDeps)
+    const h = await a.start({ ...req({ scenario: 'approval' }), ...extra } as StartRequest)
+    const aq = await h.answerQuestion({ questionRequestId: 'q1', outcome: 'cancelled' } as never)
+    const ev = await collect(h)
+    return { ev, asked, ver: h.contractVersion, aq }
+  }
+  for (const approved of [true, false]) {
+    const old = await run({}, approved)
+    const neu = await run({ hostContractVersions: [1, 2], interaction: { approval: true, question: false } }, approved)
+    for (const r of [old, neu]) {
+      assert.deepEqual(texts(r.ev), [approved ? 'approved' : 'denied'])
+      assert.equal(last(r.ev).status, 'completed')
+      assert.deepEqual(r.asked, ['r-a1'])
+      assert.deepEqual(checkEventSequence(r.ev, 'r'), [])
+      assert.equal(r.ver, 1)
+      assert.deepEqual([r.aq.accepted, r.aq.accepted ? '' : r.aq.code], [false, 'question_unsupported'])
+    }
+    assert.deepEqual(neu.ev.map((x) => x.type), old.ev.map((x) => x.type))
+  }
+  const only2 = await run({ hostContractVersions: [2] }, true)
+  assert.equal(last(only2.ev).status, 'failed')
+  assert.ok(JSON.stringify(last(only2.ev)).includes('host_contract_unsupported'), JSON.stringify(last(only2.ev)))
+  assert.deepEqual(texts(only2.ev), [])
+  assert.deepEqual(only2.asked, [])
+})
+
+const failed = (await runAll()) + (await (await import('./v2.js')).runV2Tests())
 await server.close()
 process.exit(failed === 0 ? 0 : 1)

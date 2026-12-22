@@ -1,4 +1,5 @@
-import { CONTRACT_VERSION, SCHEMA_VERSION } from './version.js'
+import { SCHEMA_VERSION, SUPPORTED_CONTRACT_VERSIONS } from './version.js'
+import { checkModeV2Fields } from './v2.js'
 import { KurocoError } from './errors.js'
 import { checkPackRelativePath, PLUGIN_ID_PATTERN, SETTING_KEY_PATTERN, VERSION_PATTERN } from './paths.js'
 import {
@@ -156,14 +157,19 @@ export function validateManifest(input: unknown): Validation<PluginManifest> {
       arr.forEach((m, i) => {
         const p = join('capabilities.modes', i)
         if (!isObject(m)) { c.add(p, 'type', 'mode must be an object'); return }
-        rejectUnknownKeys(c, p, m, ['id', 'send'])
+        // 契約 v2 の manifest は、モードごとに approval・question・output を宣言する（仕様 §6.7）
+        rejectUnknownKeys(c, p, m, cv === 2 ? ['id', 'send', 'approval', 'question', 'output'] : ['id', 'send'])
+        const extra = cv === 2 ? checkModeV2Fields(c, p, m) : undefined
         const id = reqString(c, p, m, 'id')
         const send = reqBoolean(c, p, m, 'send')
         if (id !== undefined) {
           if (seen.has(id)) c.add(join(p, 'id'), 'duplicate', `duplicate mode id: ${id}`)
           seen.add(id)
         }
-        if (id !== undefined && send !== undefined) modes.push({ id, send })
+        if (id !== undefined && send !== undefined) {
+          if (cv !== 2) modes.push({ id, send })
+          else if (extra) modes.push({ id, send, ...extra })
+        }
       })
     }
   }
@@ -231,9 +237,9 @@ export function validateManifest(input: unknown): Validation<PluginManifest> {
 
 /** 契約版の照合。構造が正しくても、版が合わなければ「契約不一致」。 */
 export function assertContractVersion(manifest: Pick<PluginManifest, 'contractVersion' | 'pluginId'>): void {
-  if (manifest.contractVersion !== CONTRACT_VERSION) {
+  if (!(SUPPORTED_CONTRACT_VERSIONS as readonly number[]).includes(manifest.contractVersion)) {
     throw new KurocoError('contract', 'contract_version_mismatch',
-      `plugin ${manifest.pluginId} requires contract v${manifest.contractVersion}, supported v${CONTRACT_VERSION}`)
+      `plugin ${manifest.pluginId} requires contract v${manifest.contractVersion}, supported v${SUPPORTED_CONTRACT_VERSIONS.join(', v')}`)
   }
 }
 

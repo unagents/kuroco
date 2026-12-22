@@ -305,6 +305,118 @@ try {
   const again = await shapeRun(firstOk, 'shape-after-failure')
   check('shape: after a load failure the host process keeps running other packs, without reloading',
     shapeOk(firstOk, again) && again.marker.before === 1 && again.marker.afterStart === 1, again)
+
+  // 契約 v2（仕様 §6.10 ケース 19）: Claude 相当・Codex 相当・JAI 相当の合成 fixture を、同じ consumer 1 つに流す。
+  // consumer はイベントの type だけで表示・制御する（プラグイン名・ベンダー名の分岐も、生の SDK イベントも無い）
+  const v2Log = (key, requestId) => ((globalThis.__kurocoV2 ??= {})[key] ?? []).filter((x) => x.startsWith(`${requestId}:`)).map((x) => x.slice(requestId.length + 1))
+  const consumeV2 = async (h, interruptOn) => {
+    const view = { text: '', delta: '', tools: [], progress: [], context: '', approvals: [], questions: 0, states: [], final: '' }
+    const events = []
+    const answerResults = []
+    for await (const e of h.events) {
+      events.push(e)
+      if (interruptOn !== undefined && e.type === interruptOn) void h.interrupt()
+      switch (e.type) {
+        case 'message.delta': if (e.block === 'text') view.delta += e.textDelta; break
+        case 'message.block': if (e.block === 'text') view.text += e.text; break
+        case 'tool.called': view.tools.push(`${e.name}(${e.input.known ? JSON.stringify(e.input.value) : '?'})`); break
+        case 'tool.finished': view.tools.push(`${e.callId}:${e.outcome}:${e.output.known ? e.output.value : '?'}`); break
+        case 'task': view.progress.push(`${e.taskId}:${e.phase}`); break
+        case 'context.usage': view.context = `${e.usedTokens.known ? e.usedTokens.value : '?'}/${e.limitTokens.known ? e.limitTokens.value : '?'}`; break
+        case 'approval.requested': view.approvals.push(e.kind); break
+        case 'question.requested': {
+          view.questions++
+          const answers = e.questions.map((q) => (q.answer === 'text' ? { questionId: q.id, text: 'blue' } : { questionId: q.id, optionIds: [q.options[0]?.id ?? ''] }))
+          void h.answerQuestion({ questionRequestId: e.questionRequestId, outcome: 'answered', answers }).then((r) => { answerResults.push(r) })
+          break
+        }
+        case 'state': view.states.push(e.state); break
+        case 'terminal': view.final = e.status; break
+        default: break
+      }
+    }
+    return { view, events, answerResults }
+  }
+  const v2Run = async (pluginId, requestId, { approve = true, hang = false, interruptOn, input = {} } = {}) => {
+    const windowCalls = []
+    const deps = {
+      log: () => {},
+      requestApproval: (r, signal) => {
+        windowCalls.push(r.kind)
+        // hang: 中断で失効するまで応答せず、失効の後で遅れて approved: true を返す
+        if (hang) return new Promise((ok) => { signal?.addEventListener('abort', () => ok({ approved: true }), { once: true }) })
+        return Promise.resolve({ approved: approve })
+      },
+    }
+    const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.v2.versionListUrl }, version: cfg.v2.version, target: T })
+    const a = kuroco.createAgent(p.ref, { pluginId, hostDeps: deps })
+    const h = await start(a, req(requestId, input, { hostContractVersions: [1, 2], interaction: { approval: true, question: true } }))
+    const r = await within(consumeV2(h, interruptOn), `v2 run ${requestId}`)
+    await new Promise((ok) => setTimeout(ok, 30))
+    const types = r.events.map((e) => e.type)
+    return {
+      view: r.view, types, contractVersion: h.contractVersion, windowCalls, answerResults: r.answerResults,
+      seqOk: seqOk(r.events, requestId), terminal: term(r.events),
+      resolutions: r.events.filter((e) => e.type === 'approval.resolved' || e.type === 'question.resolved').map((e) => `${e.type}:${e.resolution}`),
+      executed: v2Log('executed', requestId), decisions: v2Log('decisions', requestId), delivered: v2Log('delivered', requestId),
+    }
+  }
+  const [vClaude, vCodex, vJai] = cfg.v2.plugins
+  const c1 = await v2Run(vClaude, 'v2-claude')
+  check('v2 claude-like: one consumer shows text / tool / context, the approved operation runs once, host seq is contiguous',
+    c1.contractVersion === 2 && c1.view.final === 'completed' && c1.view.text === 'Hello world' && c1.view.delta === 'Hello world' && c1.view.tools.join('|') === 'Bash({"cmd":"ls"})|c1:succeeded:ok'
+      && c1.view.context === '1200/200000' && c1.view.approvals.join() === 'operation' && c1.windowCalls.join() === 'operation'
+      && c1.executed.join() === 'Bash' && c1.view.states.includes('waiting_input') && c1.view.states.at(-1) === 'idle' && c1.seqOk, c1)
+  const x1 = await v2Run(vCodex, 'v2-codex')
+  check('v2 codex-like: the same consumer shows progress, and unknown tool input / output / context limit stay unknown (not 0 or empty)',
+    x1.contractVersion === 2 && x1.view.final === 'completed' && x1.view.text === 'done' && x1.view.tools.join('|') === 'apply_patch(?)|c1:succeeded:?'
+      && x1.view.progress.join() === 't1:started,t1:updated,t1:ended' && x1.view.context === '900/?' && x1.view.approvals.join() === 'plan'
+      && x1.executed.join() === 'apply_patch' && x1.seqOk, x1)
+  const j1 = await v2Run(vJai, 'v2-jai')
+  check('v2 jai-like: the same consumer answers the question, the answer reaches the plugin once and is not turned into text or ignored',
+    j1.contractVersion === 2 && j1.view.final === 'completed' && j1.view.questions === 1 && j1.view.text === 'answer=a,blue' && j1.delivered.join() === 'answered'
+      && j1.answerResults.length === 1 && j1.answerResults[0]?.accepted === true && j1.resolutions.join() === 'question.resolved:answered'
+      && j1.windowCalls.length === 0 && j1.seqOk, j1)
+  const d1 = await v2Run(vClaude, 'v2-claude-deny', { approve: false })
+  check('v2 approval denied: the operation is not executed and tool.finished is denied',
+    d1.view.final === 'completed' && d1.executed.length === 0 && d1.decisions.join() === 'false' && d1.view.tools.join('|') === 'Bash({"cmd":"ls"})|c1:denied:?' && d1.seqOk, d1)
+  const i1 = await v2Run(vClaude, 'v2-claude-interrupt', { hang: true, interruptOn: 'approval.requested' })
+  check('v2 interrupt while an approval is pending: expired before terminal, cancelled, nothing executed, a late approved:true is discarded',
+    i1.view.final === 'cancelled' && i1.executed.length === 0 && !i1.decisions.includes('true') && i1.resolutions.join() === 'approval.resolved:expired'
+      && i1.types.indexOf('approval.resolved') < i1.types.indexOf('terminal') && !i1.view.tools.some((t) => t.includes('succeeded')) && i1.seqOk, i1)
+  const f1 = await v2Run(vJai, 'v2-jai-forbidden', { input: { scenario: 'forbidden' } })
+  check('v2 plugin-emitted state waiting_input ends the run as contract / plugin_event_forbidden',
+    f1.terminal?.status === 'failed' && f1.terminal?.failure?.category === 'contract' && f1.terminal?.failure?.code === 'plugin_event_forbidden' && !f1.view.states.includes('waiting_input'), f1)
+  // 契約 v2（仕様 §6.10 ケース 12・13）: 起動前の照合を createAgent → start の実経路で確かめる。
+  // 照合で落ちる時は、プラグインのコードを読まず、承認窓口も呼ばない
+  const v2Pre = async (requestId, deps, extra) => {
+    const before = loads().length
+    const p = await kuroco.preparePlugin({ source: { versionListUrl: cfg.v2.versionListUrl }, version: cfg.v2.version, target: T })
+    const a = kuroco.createAgent(p.ref, { pluginId: vClaude, hostDeps: deps })
+    let failure
+    let thrown = false
+    let types = []
+    try {
+      const h = await start(a, req(requestId, {}, extra))
+      const r = await within(consumeV2(h), `v2 pre ${requestId}`)
+      types = r.events.map((e) => e.type)
+      failure = r.events.find((e) => e.type === 'terminal')?.failure
+    } catch (e) {
+      thrown = true
+      failure = typeof e?.toFailure === 'function' ? e.toFailure() : { category: e?.category, code: e?.code, message: e instanceof Error ? e.message : String(e) }
+    }
+    await new Promise((ok) => setTimeout(ok, 30))
+    return { failure, thrown, types, loadsDelta: loads().length - before, pluginRan: JSON.stringify(globalThis.__kurocoV2 ?? {}).includes(`${requestId}:`) }
+  }
+  const preWindow = []
+  const n12 = await v2Pre('v2-pre-hostver', { log: () => {}, requestApproval: (r) => { preWindow.push(r.kind); return Promise.resolve({ approved: true }) } }, { interaction: { approval: true, question: true } })
+  check('v2 start negotiation (6.10-12): createAgent -> start without hostContractVersions fails as unsupported / host_contract_unsupported before any plugin code',
+    n12.failure?.category === 'unsupported' && n12.failure?.code === 'host_contract_unsupported' && n12.loadsDelta === 0 && !n12.pluginRan && preWindow.length === 0
+      && !n12.types.some((t) => t !== 'terminal'), { ...n12, preWindow })
+  const n13 = await v2Pre('v2-pre-interaction', { log: () => {} }, { hostContractVersions: [1, 2], interaction: { approval: true, question: true } })
+  check('v2 start negotiation (6.10-13): interaction.approval without an approval window fails as unsupported / interaction_mismatch before any plugin code',
+    n13.failure?.category === 'unsupported' && n13.failure?.code === 'interaction_mismatch' && n13.loadsDelta === 0 && !n13.pluginRan
+      && !n13.types.some((t) => t !== 'terminal'), n13)
 } catch (e) {
   check('host ran without an unexpected exception', false, { error: e instanceof Error ? (e.stack ?? e.message) : String(e) })
 }
