@@ -1348,6 +1348,6 @@ test('publish retry: gives up with fetch/store_write_failed after a bounded numb
   assert.deepEqual(f.tmpLeft(), [])
 })
 
-const failed = await runAll()
+const failed = (await runAll()) + (await (await import('./v2.js')).runV2Tests())
 await server.close()
 process.exit(failed === 0 ? 0 : 1)

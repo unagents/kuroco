@@ -143,14 +143,17 @@ copyFileSync(join(ROOT, 'acceptance', 'host.mjs'), join(HOST, 'host.mjs'))
 // 指定したファイルの中身で差し替える。repo の build 出力と候補アーカイブは変えない。結果ファイルに差し替えた事を記録する。
 let runtimeIndexOverride
 if (process.env.KUROCO_ACCEPT_RUNTIME_INDEX) {
-  const installed = join(HOST, 'node_modules', '@kuroco', 'runtime', 'dist', 'src', 'index.js')
+  // KUROCO_ACCEPT_RUNTIME_FILE: 差し替える対象の file 名（dist/src の直下。省略時は index.js）
+  const overrideFile = process.env.KUROCO_ACCEPT_RUNTIME_FILE ?? 'index.js'
+  if (!/^[A-Za-z0-9_-]+\.js$/.test(overrideFile)) { console.error(`FAILED: KUROCO_ACCEPT_RUNTIME_FILE は dist/src 直下の .js の名前で指定する（指定された値: ${JSON.stringify(overrideFile)}）`); process.exit(1) }
+  const installed = join(HOST, 'node_modules', '@kuroco', 'runtime', 'dist', 'src', overrideFile)
   if (!existsSync(installed)) { console.error(`FAILED: runtime の写しに ${installed} が無い`); process.exit(1) }
   const buf = readFileSync(process.env.KUROCO_ACCEPT_RUNTIME_INDEX)
   writeFileSync(installed, buf)
   // 記録するのは、書き込んだ後に写しから読み戻した中身の sha
   const back = readFileSync(installed)
   if (sha(back) !== sha(buf)) { console.error(`FAILED: ${installed} を読み戻した中身が、差し替えに使った file と違う`); process.exit(1) }
-  runtimeIndexOverride = { sha256: sha(back), bytes: back.length }
+  runtimeIndexOverride = { sha256: sha(back), bytes: back.length, file: overrideFile }
 }
 
 // 3. 試験用 HTTPS と合成パック2版
@@ -248,10 +251,27 @@ const foreignTgz = gzipSync(makeTar(packEntries('2.0.0', FT)))
 server.routes.set('/acc/foreign-2.0.0.tar.gz', { body: foreignTgz })
 server.routes.set('/acc/foreign.json', { body: JSON.stringify({ schemaVersion: 1, versions: [{ version: '2.0.0', target: FT, archive: 'foreign-2.0.0.tar.gz', sha256: sha(foreignTgz), pluginIds: ['synthetic-alpha', 'synthetic-beta'] }] }) })
 const foreignCfg = { versionListUrl: `${server.origin}/acc/foreign.json`, version: '2.0.0', target: FT, sha256: sha(foreignTgz) }
+// 3d. 契約 v2 の合成 fixture（仕様 §6.10 ケース 19）。Claude・Codex・JAI 相当の 3 種を 1 つのパックに入れる
+// 各入口は _common.mjs と本体を連結した 1 ファイルで自己完結する
+const V2_DIR = join(ROOT, 'acceptance/v2-fixtures')
+const V2_COMMON = readFileSync(join(V2_DIR, '_common.mjs'), 'utf8')
+const V2_VERSION = '20.0.0'
+const V2_PLUGINS = [['claude', 'synthetic-claude-like'], ['codex', 'synthetic-codex-like'], ['jai', 'synthetic-jai-like']]
+const v2Mode = { id: 'chat', send: true, approval: 'optional', question: 'optional', output: { messageDelta: true, reasoningSummary: true, toolInput: true, toolOutput: true, task: true, contextUsage: 'used_and_limit' } }
+const v2Tgz = gzipSync(makeTar([
+  { path: 'index.json', data: JSON.stringify({ schemaVersion: 1, plugins: Object.fromEntries(V2_PLUGINS.map(([d, id]) => [id, `plugins/${d}/manifest.json`])) }) },
+  ...V2_PLUGINS.flatMap(([d, id]) => [
+    { path: `plugins/${d}/manifest.json`, data: JSON.stringify({ ...shapeBase, pluginId: id, version: V2_VERSION, contractVersion: 2, entrypoint: `plugins/${d}/index.mjs`, capabilities: { ...shapeBase.capabilities, modes: [v2Mode] }, targets: [T] }) },
+    { path: `plugins/${d}/index.mjs`, data: [V2_COMMON, readFileSync(join(V2_DIR, `${d}-like.mjs`), 'utf8')].join('\n') },
+  ]),
+]))
+server.routes.set(`/acc/v2-${V2_VERSION}.tar.gz`, { body: v2Tgz })
+server.routes.set('/acc/v2.json', { body: JSON.stringify({ schemaVersion: 1, versions: [{ version: V2_VERSION, target: T, archive: `v2-${V2_VERSION}.tar.gz`, sha256: sha(v2Tgz), pluginIds: V2_PLUGINS.map(([, id]) => id) }] }) })
+const v2Cfg = { versionListUrl: `${server.origin}/acc/v2.json`, version: V2_VERSION, plugins: V2_PLUGINS.map(([, id]) => id) }
 
 async function runHost(label, cmd, args, cwd, storeDir) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS, pendingWindowMs: HOST_PENDING_WINDOW_MS }) } })
+  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, v2: v2Cfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS, pendingWindowMs: HOST_PENDING_WINDOW_MS }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)
