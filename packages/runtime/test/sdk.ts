@@ -590,6 +590,30 @@ test('sdk: 別プロセスどうしの並行する登録・削除でも台帳を
   assert.deepEqual(readdirSync(join(p.manifestPath, '..')).filter((n) => n.endsWith('.tmp')), [])
 })
 
+test('sdk: import の間に入口が配置先の外への link へ差し替えられたら、生成関数を返さずに拒否する', async () => {
+  const p = fresh()
+  // 入口自身が import の最中に、自分を配置先の外への link へ差し替える（検査から import までの間の差し替えの再現）
+  const swap = [
+    '',
+    "import { rmSync as __rm, symlinkSync as __ln } from 'node:fs'",
+    '{ const g = globalThis.__kurocoSwap; if (g) { globalThis.__kurocoSwap = undefined; __rm(g.entry); __ln(g.outside, g.entry) } }',
+    '',
+  ].join(NL)
+  const a = asset('t23', '1.0.0', [A], { entries: (e) => e.map((x) => (x.path === A.file ? { ...x, data: String(x.data) + swap } : x)) })
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  const entry = registry(p).agents['agent-a']?.entry as string
+  const outside = join(tmp('kuroco-sdk-out-'), 'other.mjs')
+  writeFileSync(outside, 'export {}')
+  const g = globalThis as { __kurocoSwap?: { entry: string; outside: string } | undefined }
+  g.__kurocoSwap = { entry, outside }
+  try {
+    await rejects(() => kuroco.createAgent('agent-a', {}), 'entry_untrusted')
+    // 差し替えは実際に起きた（import は走った）
+    assert.equal(g.__kurocoSwap, undefined)
+  } finally { g.__kurocoSwap = undefined }
+  assert.equal(existsSync(outside), true)
+})
+
 const failed = await runAll()
 await server.close()
 process.exit(failed > 0 ? 1 : 0)

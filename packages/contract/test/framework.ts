@@ -379,5 +379,60 @@ test('asset manifest: 正本の例を受け入れ、不正を拒否する', () =
   for (const [i, b] of bads.entries()) assert.equal(validateAssetManifest(b).ok, false, `case ${i}`)
 })
 
+test('framework: 同じターンで重なった abort()・return() は止める処理を 1 回だけ共有し、次のターン・次の query では改めて止められる', async () => {
+  let aborts = 0
+  const gate = { release: (): void => { /* abort を完了させる */ }, stop: (): void => { /* ターンを終わらせる */ } }
+  const tick = (): Promise<void> => new Promise<void>((r) => { setTimeout(r, 5) })
+  const model = defineModel(() => ({
+    async query({ prompt }, context) {
+      const out = context.messages('s')
+      const inputs: AsyncIterable<PromptInput> | PromptInput[] = typeof prompt === 'string' ? [{ text: prompt }] : (prompt as AsyncIterable<PromptInput>)
+      for await (const input of inputs) {
+        void input
+        await out.status({ state: 'running', model: 'x' })
+        await new Promise<void>((r) => { gate.stop = r })
+        await out.result({ type: 'interrupted' })
+      }
+    },
+    async abort() {
+      aborts += 1
+      await new Promise<void>((r) => { gate.release = r })
+      gate.stop()
+    },
+  }))({})
+  const ch = channel<PromptInput>()
+  const it = model.query({ prompt: ch })[Symbol.asyncIterator]()
+  ch.push({ text: 'a' })
+  assert.equal((await it.next()).value?.kind, 'status')
+  // 同じターンで abort() が 2 回重なる: impl.abort は 1 回
+  const a1 = model.abort()
+  const a2 = model.abort()
+  await tick()
+  assert.equal(aborts, 1, 'overlapping abort() calls must share one abort')
+  gate.release()
+  await Promise.all([a1, a2])
+  assert.equal((await it.next()).value?.kind, 'result')
+  // 次のターン: abort() と出力の return() が重なる。改めて 1 回だけ止める
+  ch.push({ text: 'b' })
+  assert.equal((await it.next()).value?.kind, 'status')
+  const a3 = model.abort()
+  const r = it.return?.()
+  await tick()
+  assert.equal(aborts, 2, 'abort() and return() in one turn must share one abort')
+  gate.release()
+  await Promise.all([a3, r])
+  await tick()
+  // 次の query: 同じ instance で再開でき、改めて止められる
+  const it2 = model.query({ prompt: 'c' })[Symbol.asyncIterator]()
+  assert.equal((await it2.next()).value?.kind, 'status')
+  const a4 = model.abort()
+  await tick()
+  assert.equal(aborts, 3, 'the next query must be abortable again')
+  gate.release()
+  await a4
+  assert.equal((await it2.next()).value?.kind, 'result')
+  assert.equal((await it2.next()).done, true)
+})
+
 const failed = await runAll()
 process.exit(typeof failed === 'number' && failed > 0 ? 1 : 0)

@@ -178,7 +178,7 @@ interface Feed { prompt: Prompt; close(): void }
  * （出力を読むのをやめた時・plugin の query が終わった時に、入力の待ちを取り残さない）。
  * 入力元の next() が返らないままでも、close() の後の next() はすぐ終端を返す。
  */
-function feedOf(p: Prompt): Feed {
+function feedOf(p: Prompt, onInput: () => void): Feed {
   if (typeof p === 'string' || Array.isArray(p)) return { prompt: p, close: () => { /* 単発は閉じる物が無い */ } }
   const done = { done: true as const, value: undefined }
   let closed = false
@@ -201,6 +201,7 @@ function feedOf(p: Prompt): Feed {
       const r: IteratorResult<PromptInput> = await Promise.race([src.next(), stop.then(() => done)])
       if (closed || r.done === true) return done
       checkPromptInput(r.value)
+      onInput()
       return { done: false, value: r.value }
     },
     async return(): Promise<IteratorResult<PromptInput>> { close(); return done },
@@ -226,11 +227,25 @@ export function defineModel(create: (options: Options) => PluginImplementation):
       throw new KurocoError('contract', 'invalid_implementation', 'the function passed to defineModel must return { query, abort }')
     }
     let active = false
+    // 止める処理はターンごとに 1 つ。同じターンで重なった abort() と出力の return() は同じ Promise を共有し、impl.abort を二重に呼ばない。
+    // ターンの境界（query の開始、継続入力を 1 件 plugin へ渡した時、result を書いた時、query の終了）で外し、次のターンは改めて止められる。
+    let aborting: Promise<void> | undefined
+    const turnBoundary = (): void => { aborting = undefined }
+    const abortTurn = (): Promise<void> => {
+      if (aborting !== undefined) return aborting
+      let p: Promise<void>
+      try { p = Promise.resolve(impl.abort()) } catch (e) { p = Promise.reject(e) }
+      // 失敗した時は外す（同じターンでもやり直せる）
+      const mine: Promise<void> = p.then(undefined, (e: unknown) => { if (aborting === mine) aborting = undefined; throw e })
+      aborting = mine
+      return mine
+    }
 
     const query = (input: { prompt: Prompt }): AsyncIterable<Message> => {
-      const fed = feedOf(checkPrompt(input))
+      const fed = feedOf(checkPrompt(input), turnBoundary)
       if (active) throw new KurocoError('run', 'query_active', 'a query is already running on this model instance')
       active = true
+      turnBoundary()
       const queue: Message[] = []
       const waiters: Array<() => void> = []
       let state: 'open' | 'ended' | 'failed' | 'closed' = 'open'
@@ -250,6 +265,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
               throw new KurocoError('contract', 'invalid_message', `${kind}: ${issues.map((i) => `${i.path}:${i.code}`).join(', ')}`)
             }
             queue.push(Object.freeze({ ...(body as object), kind, sessionId }) as Message)
+            if (kind === 'result') turnBoundary()
             wake()
           }
         }
@@ -259,6 +275,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
       const settle = (next: 'ended' | 'failed', err?: unknown): void => {
         if (state === 'open') { state = next; failure = err }
         active = false
+        turnBoundary()
         wake()
       }
       let run: Promise<void>
@@ -287,7 +304,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
           queue.length = 0
           wake()
           fed.close()
-          if (running) { try { await impl.abort() } catch { /* 読み手は既にいない */ } }
+          if (running) { try { await abortTurn() } catch { /* 読み手は既にいない */ } }
           return done
         },
       }
@@ -302,7 +319,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
     }
 
     const abort = async (): Promise<void> => {
-      try { await impl.abort() } catch (e) {
+      try { await abortTurn() } catch (e) {
         if (isKurocoError(e)) throw e
         throw new KurocoError('run', 'abort_failed', errText(e), { cause: e })
       }

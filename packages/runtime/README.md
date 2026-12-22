@@ -77,8 +77,8 @@ await model.abort()
 - 取得は `resolveSourceAccess` が許可した URL だけ。既定は全て不許可
 - `loadAgent` は取得・sha256 の検証・展開・配置の後に、管理用 manifest へ agent 名で merge する。plugin の code は読まない。`listAgents`・`agents` も読まない
 - 動的 import と options の束縛は `createAgent` の時に行う。モデルは manifest の key の名前の export で解決する（value の名前へは落とさない）
-- `createAgent` は import の前に毎回、台帳の entry が `agentsDir/<sha256>/` の下に在る通常 file で、途中に link が無い事を確かめる。外れていれば `load/entry_untrusted`
-- 台帳の更新は `<manifestPath>.lock`（排他作成の file、中身は所有者の token）で直列にする。待ちは 10 秒で、越えたら `fetch/registry_locked` で失敗する。古さを理由に他者の lock を奪わない。落ちたプロセスの lock が残った時は、エラーの文面に出る path を手で消す
+- `createAgent` は import の前に毎回、台帳の entry が `agentsDir/<sha256>/` の下に在る通常 file で、途中に link が無い事を確かめる。import の直後にも同じ検査をもう一度行う（検査から import までの間の link への差し替え・逸脱を拒否する。配置先を書ける利用者による file の中身の書き換えは防がない）。外れていれば `load/entry_untrusted`
+- 台帳の更新は `<manifestPath>.lock`（排他作成の file、中身は所有者の token）で直列にする。待ちは 10 秒で、越えたら `fetch/registry_locked` で失敗する。古さを理由に他者の lock を奪わない。解放は、自分が排他作成した file（同じ inode）の時だけ行う。落ちたプロセスの lock が残った時は、所有者（token の先頭の pid）が終了している事を確かめてから、エラーの文面に出る path を手で消す（動いている所有者の lock を消すと登録を失い得る）
 
 ### 配布アセットの作り方（pack）
 1. plugin を build し、入口（例 `agent.mjs`）と依存 file を 1 つの dir に揃える。`@kuroco/contract` は入口から解決できる形で同梱する

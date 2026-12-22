@@ -65,6 +65,6 @@ export { a as 'Model A', a as 'Model A (alias)' }
 - `Prompt` は `string | PromptBlock[] | AsyncIterable<PromptInput>`。`PromptBlock` は `{ type: 'text', text }` か `{ type: 'image', mediaType, data }`。image を扱えない plugin は notice か失敗で明示して拒否する（黙って落とさない。代わりの画像を作らない）
 - `options` は深い複製を凍結した物が渡る（`canUseTool` は関数のまま）。plugin が入れ子の `env`・`mcpServers` を書き換えても、他の生成には伝わらない
 - `MessageWriter` は `user_message` / `assistant_block` / `tool_call` / `tool_result` / `task` / `status` / `context` / `result` / `notice` の 9 種。`query` の Promise の解決が出力 stream の終端、拒否は stream の失敗になる
-- 利用側が出力 stream を読むのをやめると、実行中なら `abort` が呼ばれ、継続入力の iterator も終了する。以後の書き込みは `run/stream_closed`
+- 利用側が出力 stream を読むのをやめると、実行中なら `abort` が呼ばれ、継続入力の iterator も終了する。以後の書き込みは `run/stream_closed`。同じターンで重なった `abort()` と読み止めは、plugin の `abort` を 1 回だけ呼ぶ（次のターン・次の `query` では改めて呼ばれる）
 - 公開 I/F に signal / interrupt は無い。止める手段は `abort()` だけ
 - 試験は `test/framework.ts`（`npm run test:node` / `npm run test:bun`）

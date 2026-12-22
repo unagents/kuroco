@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync, lstatSync, realpathSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync, lstatSync, realpathSync, openSync, writeSync, closeSync, fstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -134,6 +134,8 @@ function writeRegistry(manifestPath: string, reg: Map<string, RegisteredAgent>):
  * lock は排他作成（wx）の file で、中身は所有者の token。時刻では奪わない: 止まっていた所有者が再開して
  * 台帳を書く余地を残さないため、待ち時間を越えたら registry_locked で失敗する（fail closed）。
  * 落ちたプロセスが残した lock は自動では外さない。エラーの文面に lock の path と所有者を出す。
+ * 手で消してよいのは、所有者（token の先頭の pid のプロセス）が確実に終了していると確かめた時だけ。
+ * 動いている所有者の lock を消すと、その所有者の書き込みと次の更新が重なり、登録を失い得る。
  */
 async function withLock<T>(manifestPath: string, fn: () => T): Promise<T> {
   const lock = `${manifestPath}.lock`
@@ -142,20 +144,30 @@ async function withLock<T>(manifestPath: string, fn: () => T): Promise<T> {
   }
   const token = `${process.pid}.${randomBytes(12).toString('hex')}`
   const deadline = Date.now() + LOCK_WAIT_MS
+  let fd = -1
   for (;;) {
-    try { writeFileSync(lock, token + NL, { mode: 0o644, flag: 'wx' }); break } catch (e) {
+    try { fd = openSync(lock, 'wx', 0o644); break } catch (e) {
       if ((e as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e })
       if (Date.now() > deadline) {
         let owner = 'unknown'
         try { owner = readFileSync(lock, 'utf8').trim() || 'unknown' } catch { /* 読めない lock（旧形式の dir など）も奪わない */ }
-        throw new KurocoError('fetch', 'registry_locked', `management manifest is locked by another update (owner ${owner}); if that process is gone, remove ${lock}`)
+        throw new KurocoError('fetch', 'registry_locked', `management manifest is locked by another update (owner ${owner}); remove ${lock} only after confirming that the owning process (the pid before the dot) has exited`)
       }
       await new Promise<void>((r) => { setTimeout(r, 20) })
     }
   }
-  try { return fn() } finally {
-    // 自分の token の時だけ外す（他の所有者の lock には触れない）
-    try { if (readFileSync(lock, 'utf8').trim() === token) unlinkSync(lock) } catch { /* 残れば次の更新は registry_locked で止まる */ }
+  try {
+    try { writeSync(fd, token + NL) } catch (e) { throw new KurocoError('fetch', 'store_write_failed', errText(e), { cause: e }) }
+    return fn()
+  } finally {
+    // 自分が排他作成した file（開いたままの fd と同じ inode）の時だけ外す。中身の token は診断用で、解放の根拠にしない
+    // （読んでから消すまでの間に差し替わった他者の lock を消さない。fd を開いている間は、その inode は再利用されない）
+    try {
+      const mine = fstatSync(fd)
+      const cur = lstatSync(lock)
+      if (cur.isFile() && cur.dev === mine.dev && cur.ino === mine.ino) unlinkSync(lock)
+    } catch { /* 残れば次の更新は registry_locked で止まる */ }
+    try { closeSync(fd) } catch { /* 閉じられなくても台帳には影響しない */ }
   }
 }
 
@@ -269,6 +281,9 @@ function createSdk(): KurocoSDK {
       try { mod = await import(pathToFileURL(a.entry).href) as Record<string, unknown> } catch (e) {
         throw new KurocoError('load', 'import_failed', errText(e), { cause: e })
       }
+      // 検査から import までの間に差し替えられた入口（link・逸脱）を、生成関数を返す前に拒否する。
+      // 配置先を書ける同じ利用者が file の中身を書き換える事は、ここでは防げない（配置先の権限が信頼の境界）
+      checkTrustedEntry(c.agentsDir, name, a)
       const out = Object.create(null) as AgentExports
       for (const m of a.models) {
         // export は key の名前だけで選ぶ。value（実モデル名）の export へは代替しない。別名もそれぞれ自分の key の export が要る
