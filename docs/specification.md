@@ -97,7 +97,7 @@ interface QuestionResolvedEvent { type: 'question.resolved'; questionRequestId: 
 - `tool.finished` は対応する `tool.called` の後に 1 回。`parentCallId` は既に出た `callId` を指す。
 - `turn.ended` はターンの終わりで、run の終端ではない。`send` を受けるモードでは、`turn.ended` の後に次の入力を受け付ける。キャンセル（`cancelled`）と失敗（`failed`）を区別し、失敗は v1 の `Failure` の分類で表す。
 - `state` に「停止」「エラー」は置かない。run が止まった事・失敗した事は `terminal` で表し、ターンの失敗は `turn.ended` で表す（Bantou の `StatusBody` の `stopped`・`error` に当たる）。
-- `turn.ended` から次のターンが始まるまでの状態は `idle`。プラグインは `turn.ended` の直後に `state: 'idle'` を出す。`waiting_input` は pending の要求（6.5）が 1 件以上ある間だけ出せる。0 件の時の `waiting_input` は契約違反。
+- `turn.ended` から次のターンが始まるまでの状態は `idle`。プラグインは `turn.ended` の直後に `state: 'idle'` を出す。`waiting_input` は runtime が出す（6.5）。プラグインが出した `waiting_input` は契約違反（`plugin_event_forbidden`。6.6 の code 一覧）。
 - 割合の項目は持たない。ホストは `usedTokens` と `limitTokens` の両方が `known: true` の時だけ割合を計算する。上限が不明の時に割合 0 を出さない。
 - 宣言した能力（6.7）とイベントの関係:
 
@@ -111,11 +111,11 @@ interface QuestionResolvedEvent { type: 'question.resolved'; questionRequestId: 
 | `contextUsage: 'none'` | `context.usage` を出さない |
 | `contextUsage: 'used'` | `limitTokens` は常に `known: false` |
 
-  宣言と食い違うイベントは契約違反として拒否する。
+  宣言と食い違うイベントは契約違反（`capability_violation`。6.6 の code 一覧）で、run を失敗で終端する。
 
 ### 6.3 操作の承認
 - 承認の対象は一つの具体的な操作。`approvalId` は run 内で一意で、解決後も再利用しない。`summary` は表示用の要約、`operation` はユーザーの判断に必要な操作名・対象・入力。計画の承認は `kind: 'plan'` で表す。
-- プラグインは v1 と同じ承認窓口 `hostDeps.requestApproval(req)` を呼ぶ。v2 の `ApprovalRequest` は `approval.requested` と同じ項目（`approvalId`・`kind`・`summary`・`operation`）を持つ。プラグインは `approval.*` のイベントを自分では出さない。出した時は契約違反。
+- プラグインは v1 と同じ承認窓口 `hostDeps.requestApproval(req)` を呼ぶ。v2 の `ApprovalRequest` は `approval.requested` と同じ項目（`approvalId`・`kind`・`summary`・`operation`）を持つ。プラグインは `approval.*` のイベントを自分では出さない。出した時は契約違反（`plugin_event_forbidden`）。
 - runtime は窓口を包んで要求の状態（6.5）を持つ。順序は次のとおり。
   1. `approval.requested` をホストのイベント列へ渡す。
   2. ホストの窓口を呼ぶ。
@@ -146,15 +146,15 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 
 - 質問はエージェント→ホストの `question.requested`（プラグインが出す）、回答はホスト→プラグインの `answerQuestion`。`approved` や `send` に埋め込まない。選択肢から選ぶ質問と自由記述は別の型。
 - `questionRequestId` は run 内で一意で、解決後も再利用しない。`approvalId` とは別の名前空間で、同じ文字列でも衝突しない。
-- runtime は `question.requested` 自体を検査する。`questionRequestId` の再利用、質問 0 件、同じ要求の中での質問 ID の重複、選択型の選択肢 0 件、選択肢 ID の重複は契約違反で、run を失敗で終端する。
+- runtime は `question.requested` 自体を検査する。`questionRequestId` の再利用、質問 0 件、同じ要求の中での質問 ID の重複、選択型の選択肢 0 件、選択肢 ID の重複は契約違反で、run を失敗で終端する（ID の再利用は `request_id_reused`、他は `question_request_invalid`。6.6 の code 一覧）。
 - `answerQuestion` の拒否は run を失敗させない。ホストへ `accepted: false` と code を返し、拒否した回答はプラグインへ渡さない。v1 の失敗の分類（`FAILURE_CATEGORIES`）に新しい分類は足さない。複数に当たる時は表の上の行を返す。
 
 | 順 | 拒否する回答 | code |
 |---|---|---|
 | 1 | 質問を扱わない run（v1 のプラグイン、モードの `question` が `none`、ホストが `interaction.question` を `false` で起動した） | `question_unsupported` |
 | 2 | この run に無い `questionRequestId`（他 run の ID を含む） | `question_unknown` |
-| 3 | 取り下げ・中断・ターン終了・終端・close で閉じた要求への回答 | `question_expired` |
-| 4 | 回答または取り消しで解決済みの要求への回答（二重応答） | `question_already_resolved` |
+| 3 | 回答または取り消しで解決済みの要求への回答（二重応答）。解決済み優先: 解決した後にターン終了・終端・close を迎えた要求もこの行 | `question_already_resolved` |
+| 4 | 回答も取り消しも受けないまま、取り下げ・中断・ターン終了・終端・close で閉じた要求への回答 | `question_expired` |
 | 5 | 未知・重複の質問 ID や選択肢 ID、単一選択への複数回答、必須回答の不足、型違い | `question_invalid_answer` |
 | 6 | 受理してプラグインへ渡したが、プラグインが失敗した | `question_delivery_failed` |
 
@@ -162,7 +162,7 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
   - 必須の質問は、単一選択なら選択肢 ID をちょうど 1 個、複数選択なら 1 個以上、自由記述なら 1 文字以上のテキストを要る。runtime は空白を削らない。
   - 必須でない質問は `answers` に載せずに省略できる。空の `optionIds`・空文字の `text` も省略として扱い、プラグインへはその質問の回答を載せずに渡す。
   - 単一選択への 2 個以上の選択肢 ID は、必須かどうかに関わらず拒否する。
-- 受理した回答・取り消しは、プラグインへ 1 回だけ渡す。プラグインが受け取った後に `question.resolved`（`answered` / `cancelled`）を出し、`accepted: true` を返す。プラグインが失敗した時は、v1 の途中例外と同じく run を失敗で終端し、要求は `expired` で閉じ、`question_delivery_failed` を返す。同じ回答を出し直しても受理しない。
+- 受理した回答・取り消しは、プラグインへ 1 回だけ渡す。プラグインが受け取った後に、runtime が `question.resolved`（`answered` / `cancelled`）を出し、`accepted: true` を返す。プラグインは `answered` / `cancelled` を出さない（6.5）。プラグインが失敗した時は、v1 の途中例外と同じく run を失敗で終端し、要求は `expired` で閉じ、`question_delivery_failed` を返す。同じ回答を出し直しても受理しない。
 - 取り消し（`outcome: 'cancelled'`）は回答と区別してプラグインへ渡す。プラグインはそれを回答や承認として扱わない。
 - 質問で「今後も」に当たる選択肢を選んでも、それだけで操作を許可せず、ホストのルールも書き換えない。「A案/B案のどちらにする？」は質問、「提示した操作や計画を実行してよい？」は承認。
 
@@ -172,15 +172,15 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | 現在 | きっかけ | 次 | ホストへ出るイベント |
 |---|---|---|---|
 | なし | プラグインが要求を出す（ID は run 内で未使用） | pending | `approval.requested` / `question.requested` |
-| なし | 使用済みの ID で要求を出す | （run を契約違反の失敗で終端） | `terminal`（failed） |
-| pending | ホストが応答（`approved` の返答、`answerQuestion` の answered / cancelled） | resolved | `*.resolved`（approved / denied / answered / cancelled） |
-| pending | エージェント側が取り下げる（承認はプラグインが窓口の signal を abort、質問はプラグインが `question.resolved` の `withdrawn` を出す） | resolved | `*.resolved`（withdrawn） |
-| pending | `interrupt`、`turn.ended`、終端、`close` | resolved | `*.resolved`（expired）。`turn.ended`・`terminal` より前に渡す |
+| なし | 使用済みの ID で要求を出す | （run を契約違反 `request_id_reused` の失敗で終端） | `terminal`（failed） |
+| pending | ホストが応答（`approved` の返答、`answerQuestion` の answered / cancelled） | resolved | `*.resolved`（approved / denied / answered / cancelled）。承認・質問とも runtime が出す |
+| pending | エージェント側が取り下げる（承認はプラグインが窓口の signal を abort、質問はプラグインが `question.resolved` の `withdrawn` を出す） | resolved | `*.resolved`（withdrawn）。承認は runtime が出す。質問はプラグインが出した物を runtime が検査し、`seq` を振り直して渡す |
+| pending | `interrupt`、`turn.ended`、終端、`close` | resolved | `*.resolved`（expired）。runtime が出し、`turn.ended`・`terminal` より前に渡す |
 | resolved | ホストの応答・回答 | resolved のまま | なし。承認の `approved: true` は捨て、質問は `question_expired` / `question_already_resolved` |
 
-- `approval.*` と `*.resolved` は runtime が出す。プラグインが出せるのは `question.requested` と、`question.resolved` の `withdrawn` だけで、他は契約違反として拒否する。
-- pending の要求が 1 件以上ある間、プラグインは `state: 'waiting_input'` を出す。無くなったら `running` へ戻す。`turn.ended` で pending はすべて `expired` になるので、`turn.ended` の後は `idle`（6.2）。
-- 終端後・close 後は v1 と同じく何も渡さない。close 後の `answerQuestion` は `question_expired`。
+- `approval.*` と `*.resolved`（質問の `answered` / `cancelled` を含む）は runtime が出す。ホスト向けの `seq` の振り直しと、`turn.ended` より前に渡す順序を runtime が保証するため。対話のイベントでプラグインが出せるのは `question.requested` と、`question.resolved` の `withdrawn` だけで、他を出した時は契約違反（6.6 の code 一覧）で run を失敗で終端する。
+- `state: 'waiting_input'` は runtime が出す（pending を持つのは runtime のため）。pending の要求が 0 件から 1 件以上になった時に出し、応答・取り下げ・中断で 0 件へ戻って run が続く時に `running` を出す。`turn.ended`・終端・`close` による失効では `running` を出さない。プラグインは `waiting_input` を出さず、出した時は契約違反（6.6 の code 一覧）。`turn.ended` で pending はすべて `expired` になるので、`turn.ended` の後は `idle`（6.2）。
+- 終端後・close 後は v1 と同じく何も渡さない。close 後の `answerQuestion` は 6.4 の表の順で返す。close より前に回答・取り消しで解決した要求は `question_already_resolved`、close で閉じた要求は `question_expired`。
 
 ### 6.6 どの層が検証するか
 | 層 | 受け持つこと |
@@ -188,6 +188,17 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | プラグイン | SDKイベントから共通型への変換。SDKへの応答の組み立て（許可／拒否、回答の形）。取得できない値を `known: false` にする。能力の宣言。ホストが応答できない対話の扱い（6.7） |
 | runtime | イベントのスキーマ（未知の type・項目の拒否）、プラグイン側の `seq` の検査とホスト向けの振り直し、ID の一意性と相関（block・call・task・要求）、承認窓口を包んだ要求の状態管理と `approval.*`・`*.resolved` の発行、`question.requested` と `answerQuestion` の検証、能力・契約版・`interaction` の起動前の照合、宣言と食い違うイベントの拒否 |
 | ホスト | 承認の可否、`remember` などのポリシーの保存と適用、タイムアウトの長さ、画面と履歴 |
+
+契約違反の code 一覧。v2 で足す契約違反は、どれも v1 の失敗の分類 `contract`（新しい分類は足さない）で、runtime が run を失敗で終端する。違反したイベントはホストへ渡さない。未知の `type`・未知の項目と `seq` の不連続（`seq_gap`）は、v1 の code のまま。
+
+| code | 違反 | 節 |
+|---|---|---|
+| `plugin_event_forbidden` | プラグインが、runtime だけが出すイベントを出した（`approval.*`、`question.resolved` の `answered` / `cancelled` / `expired`、`state: 'waiting_input'`） | 6.2・6.3・6.5 |
+| `request_id_reused` | 使用済みの `approvalId` / `questionRequestId` で要求を出した | 6.3・6.4・6.5 |
+| `question_request_invalid` | `question.requested` の質問 0 件、質問 ID の重複、選択型の選択肢 0 件、選択肢 ID の重複 | 6.4 |
+| `capability_violation` | 宣言した能力と食い違うイベントを出した（6.2 の表） | 6.2 |
+| `interaction_violation` | 応答できない対話を始めた（承認窓口を呼ばないと決めた条件で呼んだ、`question` が `none` または `interaction.question` が `false` で `question.requested` を出した） | 6.7 |
+| `event_correlation_invalid` | 相関の違反（確定後の `message.delta`、対応する `tool.called` の無い・2 回目の `tool.finished`、未出の `callId` を指す `parentCallId`） | 6.2 |
 
 ### 6.7 対応能力と契約版
 プラグインは manifest v2 で、v1 の `ModeCapability`（`id`・`send`）へモードごとに次を足して宣言する。
@@ -222,10 +233,10 @@ interface StartRequestV2 extends StartRequest {
 | `interaction.approval` が `true` で、`hostDeps.requestApproval` が無い | `interaction_mismatch` |
 | `requiredOutput` をモードの `output` が満たさない | `output_capability_missing` |
 
-  runtime 自体が扱えない `contractVersion` は、v1 のまま `contract_version_mismatch`。
+  runtime 自体が扱えない `contractVersion` は、v1 のまま `contract_version_mismatch`（分類 `contract`）。分類が分かれる理由: `contract_version_mismatch` は、プラグインの宣言する契約版が runtime と合わず、runtime がそのパックを検証できない場合。`host_contract_unsupported` は、パックと runtime は合っていて、このホストが読める版に無いだけの場合で、上の表の他の行と同じ起動前の能力の不一致（`unsupported`）として扱う。
 - runtime は、照合した `interaction` をプラグインの `start` へ渡す。
-- `approval` が `optional` で `interaction.approval` が `false` の時、プラグインは承認窓口を呼ばない。承認が要る操作は実行せず、SDKへ拒否を返し、`tool.finished` を `outcome: 'denied'` で出し、`notice`（code `approval_unavailable`）を出す。窓口を呼んだ時は契約違反の失敗で終端する。
-- `question` が `optional` で `interaction.question` が `false` の時、プラグインは `question.requested` を出さない。エージェントの質問には既定値で答えず、取り消しとしてSDKへ返し、`notice`（code `question_unavailable`）を出す。`question.requested` を出した時は契約違反の失敗で終端する。
+- `approval` が `none` の時、および `optional` で `interaction.approval` が `false` の時、プラグインは承認窓口を呼ばない。承認が要る操作は実行せず、SDKへ拒否を返し、`tool.finished` を `outcome: 'denied'` で出し、`notice`（code `approval_unavailable`）を出す。窓口を呼んだ時は契約違反（`interaction_violation`）の失敗で終端する。
+- `question` が `none` の時、および `optional` で `interaction.question` が `false` の時、プラグインは `question.requested` を出さない。エージェントの質問には既定値で答えず、取り消しとしてSDKへ返し、`notice`（code `question_unavailable`）を出す。`question.requested` を出した時は契約違反（`interaction_violation`）の失敗で終端する。
 - 任意の出力能力が欠ける時、ホストは同じ型の未対応／不明として表示する。別イベントや 0 値で埋めない。
 
 | runtime が扱える版 | プラグインの `contractVersion` | ホスト（`hostContractVersions`） | 結果 |
@@ -245,7 +256,7 @@ Node と Bun 単体実行ファイルの両方で、同じ fixture が同じ結�
 | 既存動作 | Claude | Codex | 仕分け | v2 での維持 |
 |---|---|---|---|---|
 | 問いの種別 | `can_use_tool` を道具名で permission／question／plan に分ける（[`claude/interactive.ts` L59](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/interactive.ts#L59)、[`claude/normalize.ts` L509-L527](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/normalize.ts#L509-L527)） | app-server の request の method で分ける（[`codex/normalize.ts` L272-L294](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L272-L294)） | 操作承認／質問と回答 | permission・plan は `approval.requested`、question は `question.requested`。分けるのはプラグイン |
-| 許可 | `behavior: "allow"`（[`claude/interactive.ts` L264-L270](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/interactive.ts#L264-L270)） | `accept`（[`codex/normalize.ts` L301-L305](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L301-L305)）。permissions の request は求められた permissions を返す（[`codex/normalize.ts` L306-L309](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L306-L309)） | 操作承認 | `approved: true` をプラグインが SDK の許可の形へ直す |
+| 許可 | `behavior: "allow"`（[`claude/interactive.ts` L264-L270](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/interactive.ts#L264-L270)） | `accept`（[`codex/normalize.ts` L301-L305](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L301-L305)）。permissions の request は求められた permissions を返す（[`codex/normalize.ts` L306-L308](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L306-L308)） | 操作承認 | `approved: true` をプラグインが SDK の許可の形へ直す |
 | 拒否 | `behavior: "deny"` と理由の文（[`claude/interactive.ts` L277-L279](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/interactive.ts#L277-L279)）。窓口の失敗も拒否 | `decline`。古い method は常に拒否（[`codex/normalize.ts` L298](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L298)） | 操作承認 | `approved: false`。拒否の理由の文は共通の項目にしない |
 | 取り消し | `control_cancel_request` を `ask_resolved` の cancelled にする（[`claude/normalize.ts` L528-L531](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/normalize.ts#L528-L531)） | 返事なしを `cancel` にする（[`codex/normalize.ts` L303](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L303)、[`codex/interactive.ts` L212-L236](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/interactive.ts#L212-L236)） | 操作承認／質問と回答 | `*.resolved` の `withdrawn` / `expired` |
 | 今後も許可 | `remember` と `permission_suggestions` がある時に `updatedPermissions` を返す（[`claude/interactive.ts` L266-L269](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/claude/interactive.ts#L266-L269)） | `remember` の時に `acceptForSession`、permissions は `scope: "session"`（[`codex/normalize.ts` L304-L308](https://github.com/unagents/bantou/blob/c925ea34a055e2844ba575f56998a3eb2a7885b0/packages/agent-bridge/src/plugins/codex/normalize.ts#L304-L308)） | ホスト方針 | ホストが方針を保存し、合う要求へ `approved: true` を返す。SDK側の「session の間は許可」は使わない（下の 1） |
@@ -282,21 +293,23 @@ review で確かめた事実と、実機では確かめていない点:
 2. v2 の承認: `approved: true` の操作だけ実行する。`approved: false`、取り下げ、失効では実行しない。
 3. 質問: 単一選択・複数選択・自由記述のそれぞれが、選択肢 ID・テキストでプラグインへ届く。必須でない質問の省略・空の回答は、回答なしとして届く。
 4. 質問の取り消しが回答と区別して届き、回答・承認として扱われない。
-5. 中断後・ターン終了後・終端後・close 後の応答が、許可にも回答にもならない（質問は `question_expired`）。失効後に遅れて返った `approved: true` は捨てられ、操作は実行されない。
+5. 中断後・ターン終了後・終端後・close 後の応答が、許可にも回答にもならない（未解決のまま閉じた質問は `question_expired`。回答・取り消しで解決した後にターン終了・終端・close を迎えた質問は、解決済み優先で `question_already_resolved`）。失効後に遅れて返った `approved: true` は捨てられ、操作は実行されない。
 6. 別 run の ID・未知の ID への応答を拒否する（`question_unknown`）。別 run の状態は変わらない。
 7. 二重応答の 2 回目を拒否し（`question_already_resolved`）、プラグインへは 1 回だけ届く。
 8. 不正な回答（未知・重複 ID、単一選択への複数回答、必須の不足、型違い）を `question_invalid_answer` で拒否する。拒否で run は失敗しない。複数の拒否に当たる回答は 6.4 の順の code になる。
-9. 未知の `type`・未知の項目・宣言と食い違うイベントを明示的に拒否し、run を契約違反の失敗で終端する。
-10. `approvalId`・`questionRequestId` の再利用、質問 0 件・選択肢 0 件・ID の重複がある `question.requested`、プラグインが出した `approval.*` を、契約違反の失敗で終端する。同じ文字列の `approvalId` と `questionRequestId` は衝突しない。
-11. 順序: 中断・ターン終了・終端で閉じた要求の `*.resolved`（expired）が `turn.ended`・`terminal` より前に届く。承認は `approval.requested` → 窓口の呼び出し → `approval.resolved` の順。ホストへ届く `seq` は、runtime が差し込んだイベントを含めて 0 からの連番。
+9. 未知の `type`・未知の項目・宣言と食い違うイベントを明示的に拒否し、run を契約違反（分類 `contract`）の失敗で終端する。宣言と食い違うイベントの code は `capability_violation`、相関の違反は `event_correlation_invalid`。未知の `type`・項目は v1 の code のまま。
+10. 契約違反の code（6.6 の一覧）: `approvalId`・`questionRequestId` の再利用は `request_id_reused`、質問 0 件・選択肢 0 件・ID の重複がある `question.requested` は `question_request_invalid`、プラグインが出した `approval.*`・`question.resolved` の `answered` / `cancelled` / `expired`・`state: 'waiting_input'` は `plugin_event_forbidden` で、どれも分類 `contract` の失敗で終端する。同じ文字列の `approvalId` と `questionRequestId` は衝突しない。
+11. 順序: 中断・ターン終了・終端で閉じた要求の `*.resolved`（expired）が `turn.ended`・`terminal` より前に届く。承認は `approval.requested` → 窓口の呼び出し → `approval.resolved` の順。質問は `question.requested`（プラグイン）→ `answerQuestion` → プラグインへの受け渡し → `question.resolved`（`answered` / `cancelled`。runtime が出す）→ `accepted: true` の順。プラグインが出した `withdrawn` はそのまま届く。ホストへ届く `seq` は、runtime が差し込んだイベントを含めて 0 からの連番。
 12. 旧ホストと新プラグインの不一致: `hostContractVersions` を渡さないホストに v2 のプラグインを、起動前に `host_contract_unsupported` で失敗させる。v1 しか扱えない runtime は v2 のプラグインを `contract_version_mismatch` で拒否する。どちらもプラグインのコードは走らない。
 13. `interaction` の不一致: `required` の承認・質問に応答できないホストは `interaction_unavailable`、`interaction.approval` が `true` で窓口が無い依頼は `interaction_mismatch`、`requiredOutput` を満たさないモードは `output_capability_missing` で、起動前に失敗する。
-14. `optional` で応答できないホスト: 承認が要る操作は実行されず、`tool.finished` が `denied` で届き、`notice`（`approval_unavailable`）が出る。質問は既定値で答えられず、取り消しとして扱われ、`notice`（`question_unavailable`）が出る。この時に窓口を呼ぶ・`question.requested` を出すプラグインは、契約違反の失敗で終端する。
+14. `optional` で応答できないホスト、およびモードが `approval: 'none'` / `question: 'none'` の時: 承認が要る操作は実行されず、`tool.finished` が `denied` で届き、`notice`（`approval_unavailable`）が出る。質問は既定値で答えられず、取り消しとして扱われ、`notice`（`question_unavailable`）が出る。この時に窓口を呼ぶ・`question.requested` を出すプラグインは、契約違反（`interaction_violation`）の失敗で終端する。
 15. 質問・承認がテキスト出力や無視に変換されない。
 16. 不明の表現: 入力・結果を取得できない道具、上限不明のコンテキストは `known: false` で届き、0・空文字・割合 0 で届かない。
-17. `turn.ended` の後の状態は `idle`。pending が 0 件の時の `waiting_input` を契約違反として拒否する。`turn.ended` の `failed` は `Failure` の分類を持つ。
+17. `turn.ended` の後の状態は `idle`。`waiting_input` は runtime が出す: pending が 0 件から 1 件以上になった時に届き、応答・取り下げ・中断で 0 件へ戻って run が続く時に `running` が届く。プラグインが出した `waiting_input` は `plugin_event_forbidden` で終端する。`turn.ended` の `failed` は `Failure` の分類を持つ。
 18. 受理した回答の受け渡しでプラグインが失敗した時、`question_delivery_failed` が返り、run は失敗で終端する。
 19. Claude・Codex・JAI を模した 3 種の合成 fixture を同じホスト consumer に流し、プラグイン名による分岐も生のSDKイベントも無しに、表示（本文、道具、進捗、コンテキスト）と制御（承認、質問、中断）ができる。
+20. v2 を扱える runtime × v1 のプラグイン × `hostContractVersions` が `[2]` だけのホスト: 起動前に `host_contract_unsupported`（分類 `unsupported`）で失敗し、プラグインのコードは走らない。
+21. v1 のプラグイン × v2 のホスト（`hostContractVersions` が `[1, 2]`）: v1 のイベントのまま動き、`answerQuestion` は `question_unsupported` を返す。run は失敗しない。
 
 ### 6.11 影響と後続作業の範囲
 - この文書PRは仕様書だけを変える。実行コード、既存候補（`candidates/ddcb200…`）、下流は変えない。
