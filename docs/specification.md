@@ -47,7 +47,7 @@ Kuroco自体はホストとアダプタの開発／ビルド依存。公開前�
 - contract/runtimeの版・ソースSHA・アーカイブのハッシュ・対応環境・検証結果を引き渡す。Kurocoに私有SDK・資格情報・本番の取得元を入れない。実エージェント、Bantouの統合、JAI SDKの配布は別の作業として扱う。
 
 ## 6. エージェント共通契約 v2：操作・対話・出力と状態
-この節は契約 v2（`contractVersion: 2`）の仕様。#14 の決めを反映する。6.12 は、依頼単位の run と配布物の役割についての追補で、6.2・6.7・6.10 の該当箇所もそれに合わせて改めた。実装・版更新・候補の再発行は後続タスクで、この節を入れた時点の `packages/contract`・`packages/runtime`・既存候補は v1 のまま。§1〜§5 は v1 の記述として残す。
+この節は契約 v2（`contractVersion: 2`）の仕様。#14 の決めを反映する。6.12 は、依頼単位の run と配布物の役割についての追補で、6.2・6.6・6.7・6.10 の該当箇所もそれに合わせて改めた。実装・版更新・候補の再発行は後続タスクで、この節を入れた時点の `packages/contract`・`packages/runtime`・既存候補は v1 のまま。§1〜§5 は v1 の記述として残す。
 
 ### 6.1 採用基準と範囲
 - 共通契約に入れる基準は、ホストがエージェントを切り替えても同じ意味・操作・表示を必要とするか。全プラグインが今その値を出せる必要はない。出せる能力は宣言し、出せない値は同じ型の「未対応／不明」で表す。
@@ -97,7 +97,7 @@ interface QuestionResolvedEvent { type: 'question.resolved'; questionRequestId: 
 - `tool.finished` は対応する `tool.called` の後に 1 回。`parentCallId` は既に出た `callId` を指す。
 - `turn.ended` はターンの終わりで、run の終端ではない。1 回の依頼（1 回の `start`）の中で、ターン（モデルの出力と道具の実行の 1 巡）は必要なだけ続く。`turn.ended` の後に、同じ run が次の依頼を受け付けることはない。次の依頼は新しい `start` で渡す（6.12）。キャンセル（`cancelled`）と失敗（`failed`）を区別し、失敗は v1 の `Failure` の分類で表す。
 - `state` に「停止」「エラー」は置かない。run が止まった事・失敗した事は `terminal` で表し、ターンの失敗は `turn.ended` で表す（Bantou の `StatusBody` の `stopped`・`error` に当たる）。
-- `turn.ended` から、同じ依頼の中の次のターンが始まるまでの状態は `idle`。`idle` は次の依頼の入力待ちを意味しない（6.12）。プラグインは `turn.ended` の直後に `state: 'idle'` を出す。`waiting_input` は runtime が出す（6.5）。プラグインが出した `waiting_input` は契約違反（`plugin_event_forbidden`。6.6 の code 一覧）。
+- `turn.ended` から、同じ依頼の中の次のターンが始まるまでの状態は `idle`。`idle` は次の依頼の入力待ちを意味しない（6.12）。最終ターンの後の `idle` は、次のターンが続く事を意味しない（その後に `result` と `terminal` が続く）。プラグインは `turn.ended` の直後に `state: 'idle'` を出す。`waiting_input` は runtime が出す（6.5）。プラグインが出した `waiting_input` は契約違反（`plugin_event_forbidden`。6.6 の code 一覧）。
 - 割合の項目は持たない。ホストは `usedTokens` と `limitTokens` の両方が `known: true` の時だけ割合を計算する。上限が不明の時に割合 0 を出さない。
 - 宣言した能力（6.7）とイベントの関係:
 
@@ -187,7 +187,7 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | 層 | 受け持つこと |
 |---|---|
 | プラグイン | SDKイベントから共通型への変換。SDKへの応答の組み立て（許可／拒否、回答の形）。取得できない値を `known: false` にする。能力の宣言。ホストが応答できない対話の扱い（6.7） |
-| runtime | イベントのスキーマ（未知の type・項目の拒否）、プラグイン側の `seq` の検査とホスト向けの振り直し、ID の一意性と相関（block・call・task・要求）、承認窓口を包んだ要求の状態管理と `approval.*`・`*.resolved` の発行、`state: 'waiting_input'` と pending が 0 件へ戻った時の `state: 'running'` の発行、`question.requested` と `answerQuestion` の検証、能力・契約版・`interaction` の起動前の照合、宣言と食い違うイベントの拒否 |
+| runtime | イベントのスキーマ（未知の type・項目の拒否）、プラグイン側の `seq` の検査とホスト向けの振り直し、ID の一意性と相関（block・call・task・要求）、承認窓口を包んだ要求の状態管理と `approval.*`・`*.resolved` の発行、`state: 'waiting_input'` と pending が 0 件へ戻った時の `state: 'running'` の発行、`question.requested` と `answerQuestion` の検証、能力・契約版・`interaction` の起動前の照合、依頼の設定とモードの `options` の起動前の照合（6.12.2）、`run.started`・`result` の個数・順序・`terminal` との整合の検査（6.12.2）、宣言と食い違うイベントの拒否 |
 | ホスト | 承認の可否、`remember` などのポリシーの保存と適用、タイムアウトの長さ、画面と履歴 |
 
 契約違反の code 一覧。v2 で足す契約違反は、どれも v1 の失敗の分類 `contract`（新しい分類は足さない）で、runtime が run を失敗で終端する。違反したイベントはホストへ渡さない。未知の `type`・未知の項目と `seq` の不連続（`seq_gap`）は、v1 の code のまま。
@@ -199,15 +199,16 @@ answerQuestion(reply: QuestionReply): Promise<AnswerResult>
 | `question_request_invalid` | `question.requested` の質問 0 件、質問 ID の重複、選択型の選択肢 0 件、選択肢 ID の重複 | 6.4 |
 | `capability_violation` | 宣言した能力と食い違うイベントを出した（6.2 の表） | 6.2 |
 | `interaction_violation` | 応答できない対話を始めた（承認窓口を呼ばないと決めた条件で呼んだ、`question` が `none` または `interaction.question` が `false` で `question.requested` を出した） | 6.7 |
-| `event_correlation_invalid` | 相関の違反（確定後の `message.delta`、同じ `messageId`・`blockIndex` の重複した `message.block`、対応する `tool.called` の無い・2 回目の `tool.finished`、未出の `callId` を指す `parentCallId`、`started` より前の `task` の `updated` / `ended`、2 回目の `ended`、未知・解決済み・失効済みの要求を指す `question.resolved` の `withdrawn`） | 6.2・6.5 |
+| `event_correlation_invalid` | 相関の違反（確定後の `message.delta`、同じ `messageId`・`blockIndex` の重複した `message.block`、対応する `tool.called` の無い・2 回目の `tool.finished`、未出の `callId` を指す `parentCallId`、`started` より前の `task` の `updated` / `ended`、2 回目の `ended`、未知・解決済み・失効済みの要求を指す `question.resolved` の `withdrawn`、2 回目の `run.started`、プラグインの他のイベントより後の `run.started`） | 6.2・6.5・6.12.2 |
+| `result_invalid` | `result` の違反（2 回目の `result`、`result` の無い `completed` の `terminal`、`result` の後の `terminal` 以外のイベント、`stop` と `terminal` の食い違い、`stop` が `failed`・`limit_reached` なのに `failure` が無い、`outputFormat` を渡した依頼の `completed` で `structuredOutput` が `known: false`） | 6.12.2 |
 
 ### 6.7 対応能力と契約版
-プラグインは manifest v2 で、v1 の `ModeCapability`（`id`・`send`）へモードごとに次を足して宣言する。
+プラグインは manifest v2 で、v1 の `ModeCapability` の `id` へ、モードごとに次を足して宣言する。v2 のモードは `send` を持たない（6.12.2。v1 の `send` は v1 のまま）。
 
 ```ts
 interface OutputCapability { messageDelta: boolean; reasoningSummary: boolean; toolInput: boolean; toolOutput: boolean; task: boolean; contextUsage: 'none' | 'used' | 'used_and_limit' }
 interface ModeCapabilityV2 {
-  id: string; send: boolean // v2 のモードは false を宣言する（6.12）
+  id: string // v2 のモードは send を持たない（6.12.2）。send が在る manifest v2 は検証で拒否する
   approval: 'none' | 'optional' | 'required' // required: ホストが承認に応答できなければ起動しない
   question: 'none' | 'optional' | 'required' // required: ホストが質問に応答できなければ起動しない
   output: OutputCapability
@@ -233,6 +234,7 @@ interface StartRequestV2 extends StartRequest {
 | モードの `approval` / `question` が `required` で、`interaction` の対応する値が `false` | `interaction_unavailable` |
 | `interaction.approval` が `true` で、`hostDeps.requestApproval` が無い | `interaction_mismatch` |
 | `requiredOutput` をモードの `output` が満たさない | `output_capability_missing` |
+| 依頼の設定（`options` の各項目、`resumeRef`）が、モードの `options` の宣言に無い（6.12.2） | `option_unsupported` |
 
   runtime 自体が扱えない `contractVersion` は、v1 のまま `contract_version_mismatch`（分類 `contract`）。分類が分かれる理由: `contract_version_mismatch` は、プラグインの宣言する契約版が runtime と合わず、runtime がそのパックを検証できない場合。`host_contract_unsupported` は、パックと runtime は合っていて、このホストが読める版に無いだけの場合で、上の表の他の行と同じ起動前の能力の不一致（`unsupported`）として扱う。
 - runtime は、照合した `interaction` をプラグインの `start` へ渡す。
@@ -311,13 +313,13 @@ review で確かめた事実と、実機では確かめていない点:
 19. Claude・Codex・JAI を模した 3 種の合成 fixture を同じホスト consumer に流し、プラグイン名による分岐も生のSDKイベントも無しに、表示（本文、道具、進捗、コンテキスト）と制御（承認、質問、中断）ができる。
 20. v2 を扱える runtime × v1 のプラグイン × `hostContractVersions` が `[2]` だけのホスト: 起動前に `host_contract_unsupported`（分類 `unsupported`）で失敗し、プラグインのコードは走らない。
 21. v1 のプラグイン × v2 のホスト（`hostContractVersions` が `[1, 2]`）: v1 のイベントのまま動き、`answerQuestion` は `question_unsupported` を返す。run は失敗しない。
-22. 依頼単位の run: 1 回の `start` が 1 回の依頼で、複数のターン（`turn.ended` が 2 回以上）を経て、`result` → `terminal` の順で終わる。`turn.ended` の後の `send` は次の依頼として受け付けられない。モードが `send: true` の manifest v2 は検証で拒否される。
-23. option の未対応: モードの `options` が宣言していない `permissionMode`・`cwd`・`mcpServers`・`outputFormat`・`resumeRef` を渡した依頼は、起動前に `option_unsupported`（分類 `unsupported`）で失敗し、プラグインのコードは走らない。黙って無視しない。別の値へ代替しない。
-24. 開始時の続きの ID: `run.started` が、プラグインの最初のイベントとして 1 回だけ届く。続きの ID を取得できないエージェントでは `known: false` で届き、空文字で届かない。2 回目の `run.started`、他のイベントより後の `run.started` は契約違反（`event_correlation_invalid`）。
-25. result の中身: `completed` で終わる run では、`result` が `terminal` の直前に 1 回だけ届き、最終の文・止まった理由・続きの ID・run の使用量を持つ。`outputFormat` を渡した依頼では `structuredOutput` が `known: true` で届き、渡していない依頼では `known: false`。`result` の無い `completed`、2 回目の `result`、`result.stop` と `terminal` の食い違いは契約違反（`result_invalid`）。
-26. resumeRef での続き: 1 回目の `result` の `resumeRef` を次の `start` の `resumeRef` に渡すと、合成 fixture が前の依頼を引き継ぐ。渡さない `start` は引き継がない（Kuroco は続きの ID を保存しない）。設定の変更: `interrupt` の後、別の `modelId` と同じ `resumeRef` の新しい `start` で続きができる。run の途中で設定を変える口は無い。
+22. 依頼単位の run: 1 回の `start` が 1 回の依頼で、複数のターン（`turn.ended` が 2 回以上）を経て、`result` → `terminal` の順で終わる。最終ターンの後の `idle` の後に、次のターンは始まらない。v2 の run のハンドルで `send` を呼ぶと型付きの拒否（`send_unsupported`）が返り、プラグインへは渡らず、run は続く。モードに `send` が在る manifest v2 は検証で拒否される。
+23. option の未対応: モードの `options.permissionModes` に在る `permissionMode` を渡した依頼は起動し、その値がプラグインへ届く。無い値を渡した依頼は、起動前に `option_unsupported`（分類 `unsupported`）で失敗し、プラグインのコードは走らない。`false` の項目に当たる `cwd`・`mcpServers`・`outputFormat`、`resume: false` のモードへの `resumeRef` も同じ。黙って無視しない。別の値へ代替しない。`permissionMode` を渡さない依頼は、合成 fixture の最も狭い既定で動く。v1 のプラグインへ `options` を渡した依頼は `option_unsupported` で失敗する。
+24. 開始時の続きの ID: `run.started` が、プラグインの最初のイベントとして、プラグインの出す `state` より前に 1 回だけ届く。続きの ID を取得できないエージェントでは `known: false` で届き、空文字で届かない。2 回目の `run.started`、プラグインの他のイベントより後の `run.started` は契約違反（`event_correlation_invalid`）。`run.started.resumeRef` と `result.resumeRef` の値が違っても、違反にならない。
+25. result の中身: `result` が `terminal` の直前に 1 回だけ届き、最終の文・止まった理由・続きの ID・run の使用量を持つ。`stop` と `terminal` の対応（`completed` → `completed`、`limit_reached` → `failed`、`cancelled` → `cancelled`、`failed` → `failed`）を 4 つとも確かめる。`limit_reached` では `result` が届いた上で `terminal` が `failed` になる。runtime が失敗で終端する時（契約違反、起動前の失敗）は、`result` が無いまま `terminal`（failed）が届く。`outputFormat` を渡した依頼の `completed` では `structuredOutput` が `known: true` で届き、渡していない依頼では `known: false`。`outputFormat` を渡したのに `completed` の `structuredOutput` が `known: false` の時、`result` の無い `completed`、2 回目の `result`、`stop` と `terminal` の食い違い、`failure` の無い `failed`・`limit_reached` は契約違反（`result_invalid`）。`result` の後に pending が残っている時、`expired` の解決が `result` と `terminal` の間に届く。
+26. resumeRef での続き: 1 回目の `result` の `resumeRef` を次の `start` の `resumeRef` に渡すと、合成 fixture が前の依頼を引き継ぐ。渡さない `start` は引き継がない。設定の変更: `interrupt` の後、別の `modelId` と同じ `resumeRef` の新しい `start` で続きができる。「Kuroco は続きの ID を保存しない」「run の途中で設定を変える口は無い」は否定の主張なので、実行ではなく型・API の確認（ハンドルと依頼の型に、その口が無い事）で確かめる。
 27. run の使用量と context usage の区別: `result.usage` は依頼全体の量、`context.usage` は今のコンテキストの量で、互いに転記されない。取得できない使用量は `known: false` で届き、0 で届かない。
-28. CLI 相当の合成アダプタ: 行単位の JSON を標準出力へ書く合成 CLI（子 process）を、(b) の作者向けの口で `AgentPlugin` に包んでパッケージ化し、適合性の検査を通し、(a) から他の fixture と同じ consumer で使える。ホストの consumer は CLI である事を知らない。`interrupt`・`close` の後に子 process が残らない（プラグインの `close` が後始末する。ホストは pid を受け取らない）。
+28. CLI 相当の合成アダプタ: 前提になる (b) の道具（パッケージ化、適合性の検査の入口、子 process の起動・後始末の部品）は後続で、今は未実装。道具ができた時に受入へ入れる。行単位の JSON を標準出力へ書く合成 CLI（子 process）を、(b) の作者向けの口で `AgentPlugin` に包んでパッケージ化し、適合性の検査を通し、(a) から他の fixture と同じ consumer で使える。検証項目: CLI の出力が DI の形（`AgentPlugin` の契約のイベント）へ変換されている、ホストの consumer は CLI である事を知らない、`close` の後に子 process が残らない、`close` を 2 回呼んでも同じ結果になる、`interrupt` だけで `close` していない間は子 process が残り得て `close` で終わる、ホストは pid を受け取らない。
 
 ### 6.11 影響と後続作業の範囲
 - この文書PRは仕様書だけを変える。実行コード、既存候補（`candidates/ddcb200…`）、下流は変えない。
@@ -327,7 +329,7 @@ review で確かめた事実と、実機では確かめていない点:
 - この節は Bantou のコードの読み取りで書いた。実機の Claude・Codex・JAI での動作は確かめていない。
 
 ### 6.12 追補：依頼単位の run と、配布物 2 つの役割
-この項は #14 の後続（Bantou #82）で、利用者の説明を受けて足した。6.1〜6.11 と食い違う所はこの項を正とし、6.2・6.7・6.10 の該当箇所は合わせて改めた。この項を入れた時点の実装は、この項に合っていない（後続で合わせる）。
+この項は #14 の後続（Bantou #82）で、利用者の説明を受けて足した。6.1〜6.11 と食い違う所はこの項を正とし、6.2・6.6・6.7・6.10 の該当箇所は合わせて改めた。この項を入れた時点の実装は、この項に合っていない（後続で合わせる）。
 
 #### 6.12.1 配布物 2 つの役割
 Kuroco の配布物は役割で 2 つに分かれる。基準は Claude Agent SDK の TypeScript SDK で、Kuroco はその層に当たる。違いは、内部の実装（エージェント）を DI で注入する点。Bantou 専用ではなく、他のホストでも使う。
@@ -344,6 +346,7 @@ Kuroco の配布物は役割で 2 つに分かれる。基準は Claude Agent SD
 | 変換を書くための作者向けの口 | `AgentPlugin.create(deps) → { probe, start }`、イベントの型、manifest の型。実装の I/O（CLI の標準入出力、個別 SDK のイベント）から契約のイベントへの変換を、この口だけを参照して書ける | §3 の 1 項目め（作者向け契約）。在る |
 | パッケージ化 | ルート索引・manifest・entrypoint を持つ `.tar.gz` と、版一覧に載せる SHA-256 を作る手順または道具 | §3 の 2・3 項目めは形式だけを決めている。作る道具は無い（後続） |
 | 適合性の検査 | 作ったプラグインを、ホスト無しで契約に照らして検査する（manifest、入口の export、イベントの型・順序・終端、能力の宣言との一致） | §1 の「適合性fixture」。作者が自分のプラグインへ当てる入口は無い（後続） |
+| 子 process の起動・後始末の部品 | 子 process の起動、終了の待ち合わせ、残った process の終了。エージェント DI の `close` がこれを使う（6.12.3） | §3 に無い。無い（後続） |
 
 DI の境界での線引き。エージェントの仕組みとして、どのエージェントにも要る共通の機能は Kuroco の役割とし、各エージェントの DI には固有の差分だけを持たせる。
 
@@ -360,8 +363,9 @@ DI の境界での線引き。エージェントの仕組みとして、どの�
 | 依頼の設定を実装の引数・設定へ渡す | エージェント DI |
 | 続きの ID・最終の文・使用量・structured output を実装から取り出す。取得できない値を `known: false` にする | エージェント DI |
 | 能力の宣言 | エージェント DI |
-| 子 process の起動と、`close` での後始末 | エージェント DI |
-| 設定・セッション・続きの ID の管理、使うモデルの組の用意、承認の可否、画面と履歴 | ホスト |
+| 子 process の起動・後始末の部品（起動、終了の待ち合わせ、残った process の終了） | Kuroco（(b) フレームワーク。後続） |
+| その部品を使って、自分の実装の子 process を起動し、`close` で後始末する | エージェント DI |
+| 設定・セッション・続きの ID の管理、使うモデルの組の用意、承認の可否、画面と履歴、Kuroco の出した結果を自分の画面でどう出すかの接合 | ホスト |
 
 分け方の例（道具の呼び出しを畳んで出す場合。口の名前は説明のための仮の物で、この項では名前と形を決めない）:
 
@@ -369,11 +373,13 @@ DI の境界での線引き。エージェントの仕組みとして、どの�
 |---|---|---|
 | エージェント DI | 自分の生の出力 1 件を、Kuroco の決めた形へ変換する小さな口 | `getToolCallResult`: 自身の生の tool call を、この口の出力の形に合うように実装する |
 | Kuroco | DI の口を中で呼び、組み合わせる・畳む・まとめる共通の機能 | `getListToolCallResult`: 中で `getToolCallResult` を複数回呼び、結果を畳んで渡す |
-| ホスト | Kuroco の機能だけを使う | 畳んだ結果を受け取る。DI の口を直接呼ばない |
+| ホスト | Kuroco の機能だけを使い、その結果を自分の画面でどう出すかを接合する | 畳んだ結果を受け取り、どう表示するかを決める。DI の口を直接呼ばない |
 
-作者が実装するのは 1 件ずつの最小の変換で、共通化できる処理は Kuroco が持つ。
+作者が実装するのは 1 件ずつの最小の変換で、共通化できる処理は Kuroco が 1 か所で持つ。Kuroco が受け持つのは共通の機能を出す所までで、それをホストの画面でどう出すかを接合するのはホストの役目。
 
-Kuroco は、実行中の設定の切り替えなど、エージェントを操作する仕組みを持たない（責務の境界がぶれるため）。
+未決: この例の形（Kuroco が DI の口を呼ぶ）と、現行の契約（プラグインがイベントを流す形。§3、6.2）との関係は決めていない。上の線引きの表の「実装の I/O と `AgentPlugin` の契約との変換（イベント、承認・回答の応答の形）」は現行の契約で書いた行で、この例の「小さな口」とは未整理のまま並んでいる。どちらへ揃えるかは、利用者に確認してから決める。
+
+Kuroco は、実行中の設定の切り替え（モデル、権限、作業ディレクトリなど）を持たない（責務の境界がぶれるため）。run に対して持つ口は、`interrupt`・`close`・`answerQuestion` と承認窓口だけ。
 
 #### 6.12.2 ホストの呼び方：1 start = 1 回の依頼
 基準は Claude Agent SDK の `query()`。`start` はセッション開始を含む 1 回の依頼で、ホストは依頼（ユーザーの発言）ごとに、その時点の設定と発言を渡して `start` を呼ぶ。
@@ -381,7 +387,7 @@ Kuroco は、実行中の設定の切り替えなど、エージェントを操�
 - 1 回の `start` が 1 回の依頼の run。run の中でターン（モデルの出力と道具の実行の 1 巡）は必要なだけ続き、終わりに依頼の結果（`result`）を返して終端する。
 - 設定・セッション・続きの ID の管理はホスト。Kuroco は続きの ID を保存せず、前の依頼の設定を覚えない。続ける時は、ホストが `resumeRef` を渡す。
 - 設定を変える時は、`interrupt` して新しい `start` を呼ぶ。Kuroco もプラグインも、run の途中でモデルなどの設定を自分で切り替えない。
-- v2 の run は、`send` で次の依頼を受けない。manifest v2 のモードは `send: false` を宣言し、`true` は manifest の検証で拒否する。`turn.ended` は依頼の中のターンの終わり、`idle` は同じ依頼の中の次のターンまでの状態で、次の依頼の入力待ちではない（6.2）。v1 のプラグインの `send` は v1 のまま。
+- v2 の run は、`send` で次の依頼を受けない。manifest v2 のモードは `send` を持たず（6.7）、`send` が在る manifest v2 は検証で拒否する。v2 の run のハンドルで `send` を呼んだ時、runtime は型付きの拒否（`send_unsupported`）を返し、プラグインへは渡さない。run は失敗で終端せず、そのまま続く。`turn.ended` は依頼の中のターンの終わり、`idle` は同じ依頼の中の次のターンまでの状態で、次の依頼の入力待ちではない（6.2）。最終ターンの後の `idle` は、次のターンが続く事を意味しない。v1 のプラグインの `send` は v1 のまま。
 
 依頼へ足す設定（6.7 の `StartRequestV2` へ足す。`modelId`・`resumeRef` は v1 の項目のまま）:
 
@@ -400,6 +406,10 @@ interface ModeCapabilityV2 { /* 6.7 の項目に加えて */ options: RunOptionC
 ```
 
 - runtime は、プラグインのコードを起動する前に依頼の設定とモードの `options` を照合する。宣言に無い設定（`permissionModes` に無い `permissionMode`、`false` の項目に当たる `cwd`・`mcpServers`・`outputFormat`、`resume: false` のモードへの `resumeRef`）は、`option_unsupported`（v1 の失敗の分類 `unsupported`）で起動前に失敗する。黙って無視せず、別の値へ代替しない。
+- `permissionMode` を渡さない依頼では、エージェント DI は実装の最も狭い既定で動かし、ホストが設定した許可を広げない（§2）。
+- `mcpServers` の中身は Kuroco が解釈しない。渡された物より道具・接続先を広げない事は、エージェント DI の責任。
+- v1 のプラグインへ `options` を渡した依頼は、起動前に `option_unsupported` で失敗する（v1 のモードは `options` の宣言を持たない）。`modelId`・`resumeRef` は v1 のまま。
+- 同じ `resumeRef` で、前の run が閉じる前に新しい `start` を呼んだ時、Kuroco は検出も拒否もしない（続きの ID を保存・照合しないため）。前の run を `interrupt`・`close` してから呼ぶのはホストの責任で、同時に動かした時の結果はエージェントの実装による。
 
 足すイベント（6.2 の v2 のイベントへ足す。どちらもプラグインが出す）:
 
@@ -416,20 +426,34 @@ interface ResultEvent {
   usage: RunUsage // run（この依頼）の使用量。context.usage とは別
   structuredOutput: Known<JsonValue> // outputFormat を渡した依頼の結果
   resumeRef: Known<string> // 続きの ID
-  failure?: Failure // stop が failed の時は必須、他では持たない
+  failure?: Failure // stop が failed・limit_reached の時は必須、他では持たない
 }
 ```
 
-- `run.started`: 2 回目、他のイベントより後の物は契約違反（`event_correlation_invalid`）。
-- `result` と `terminal` の対応: `completed`・`limit_reached` は `terminal` の `completed`、`cancelled` は `cancelled`、`failed` は `failed`。`completed` の `terminal` には `result` が必須。`result` の後にプラグインが出せるのは `terminal` だけ。2 回目の `result`、`result` の無い `completed`、`stop` と `terminal` の食い違いは契約違反（`result_invalid`。v1 の失敗の分類 `contract`）。
+- `run.started`: プラグインの最初のイベントで、プラグインの出す `state`（`starting` を含む）より前に出す。2 回目、プラグインの他のイベントより後の物は契約違反（`event_correlation_invalid`）。
+- `run.started.resumeRef` と `result.resumeRef` がどちらも `known: true` で値が違う時は、違反にしない。ホストは `result` の値を次の `start` に使う。`result` が無い時は `run.started` の値を使う。
+- `result.stop` と `terminal` の対応は下の表。上限到達（`limit_reached`）は成功ではなくエラーの結果で、`result` は出し、`terminal` は `failed`。`completed` の `terminal` には `result` が必須。`result` の後にプラグインが出せるのは `terminal` だけ。2 回目の `result`、`result` の無い `completed`、`stop` と `terminal` の食い違いは契約違反（`result_invalid`。v1 の失敗の分類 `contract`）。
 - runtime が失敗で終端する時（契約違反、途中例外、起動前の失敗）は、`result` が無いまま `terminal`（failed）になる事がある。ホストは `result` の有無を前提にしない。
 - run の使用量（`result.usage`）は依頼全体の量。`context.usage`（6.2）は今のコンテキストの量で、別の物。互いに転記しない。
-- `outputFormat` を渡さなかった依頼の `structuredOutput` は `known: false`。
+- `outputFormat` を渡さなかった依頼の `structuredOutput` は `known: false`。渡した依頼では、`stop` が `completed` の時に `known: true` が必須（`known: false` は `result_invalid`）。`completed` 以外では `known: false` でよい。
+- `result` の後に pending の承認・質問が残っている時、runtime は `result` をホストへ渡した後、残った要求を `expired` で解決するイベント（`approval.resolved`・`question.resolved`）を出し、その後に `terminal` を渡す。
+
+| `result.stop` | `terminal` | `result.failure` |
+|---|---|---|
+| `completed` | `completed` | 持たない |
+| `limit_reached` | `failed` | 必須 |
+| `cancelled` | `cancelled` | 持たない |
+| `failed` | `failed` | 必須 |
 
 #### 6.12.3 子 process の後始末
-エージェントの実装が子 process を使う時、起動と後始末はエージェント DI の責任で、run の `close` で終わらせる。ホストへ pid を渡す口は作らない。協調しないコードの強制停止を保証しない点は §4 のまま。
+エージェントの実装が子 process を使う時、起動・後始末の部品は (b) のフレームワークが提供する（後続。今は無い）。エージェント DI はその部品を使って起動し、run の `close` で終わらせる。ホストへ pid を渡す口は作らない。
+
+- `interrupt` は依頼を止める合図で、子 process の終了を保証しない。`interrupt` だけで `close` していない run の子 process は残り得る。ホストは `interrupt` の後も `close` を呼ぶ。
+- `close` は 2 回呼んでも同じ結果になる（冪等）。
+- 協調しないコードの強制停止を保証しない点は §4 のまま。
 
 #### 6.12.4 #14 との差と、後続への影響
 - #14 の本文の「対話runではターン終了後に次の入力を受け付ける」は採らない。次の入力は新しい `start` で渡す。
-- 後続の実装で合わせる物: `run.started`・`result` の型と検査、`options` の型と起動前の照合（`option_unsupported`）、manifest v2 の `send: true` の拒否、`result_invalid`、(b) のパッケージ化と適合性の検査の入口、6.10 のケース 22〜28。6.10 のケース 1〜21 のうち、`turn.ended` の後に次の入力を受ける前提の物は無い。
+- 後続の実装で合わせる物: `run.started`・`result` の型と検査、`options` の型と起動前の照合（`option_unsupported`）、manifest v2 のモードからの `send` の除去と v2 の run での `send` の拒否（`send_unsupported`）、`limit_reached` の `terminal`（failed）、(b) の子 process の起動・後始末の部品、`result_invalid`、(b) のパッケージ化と適合性の検査の入口、6.10 のケース 22〜28。6.10 のケース 1〜21 のうち、`turn.ended` の後に次の入力を受ける前提の物は無い。
+- 未決: Kuroco が DI の口を呼ぶ形（6.12.1 の例）へ現行の契約を改めるかどうか。利用者に確認してから決める。
 - この項は文書だけの変更で、実装と候補は変えていない。
