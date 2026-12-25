@@ -1,5 +1,5 @@
 import { createGunzip } from 'node:zlib'
-import { KurocoError, checkPackRelativePath } from '@kuroco/contract'
+import { KurocoError, checkPackRelativePath } from '@kuroco/contract/dist/src/internal.js'
 
 export interface PackFile { path: string; data: Buffer }
 export interface TarLimits { maxExtractedBytes: number; maxEntries: number }

@@ -3,12 +3,12 @@
 Kuroco v1 の runtime（docs/specification.md §2〜§4）。取得・検証・版別ストア・実行時の契約検証・ESM ローダー・DI・ライフサイクル。依存は `@kuroco/contract` と Node 組み込みモジュールだけ。
 
 ```ts
-import { createKuroco } from '@kuroco/runtime'
-const kuroco = createKuroco({ store: { dir, limits }, resolveSourceAccess, log })
+import { kuroco } from '@kuroco/runtime' // 公開入口の実行時 export は kuroco だけ。使い方は下の「利用側 SDK」
 ```
 
 ## 構成
-- `src/index.ts` `createKuroco`（inspectSource / preparePlugin / listModels / createAgent）
+- `src/index.ts` 公開入口。`kuroco` と型だけを列挙する
+- `src/legacy.ts` 旧 API の `createKuroco`（inspectSource / preparePlugin / listModels / createAgent）。公開入口からは export しない。repo 内の試験と旧受入（`acceptance/host.mjs`）だけが使う
 - `src/fetch.ts` 許可済み HTTPS の取得（リダイレクトは各段で許可を取り直す）
 - `src/tar.ts` 上限つき gunzip と tar の検査（依存なし）
 - `src/pack.ts` 索引・manifest・入口の検証（コードは読み込まない）
@@ -56,8 +56,8 @@ npm run test:bun
 - 中断は強制停止ではない（§4）。`signal` の中断や interrupt を無視するプラグイン（import・`probe`・`start` が返らない物）では、`agent.start` は待ち続ける。runtime はプラグインの処理を打ち切らない
 - 承認要求の `requestId` の検証は「同じ agent で実行中の `requestId` の集合」に対して行う。`create(deps)` の依存は agent 単位で、run ごとには分かれない。同じ agent の別 run の id を渡す取り違えは runtime では防がず、プラグイン側の責任（§4「DI はサンドボックスではない」）。別の agent の id、実行中でない id は断る
 
-## 利用側 SDK（singleton `kuroco`）
-`src/sdk.ts`。上の `createKuroco`（v1/v2）とは別の I/F で、配布アセットの登録と、登録済み agent の生成を受け持つ。
+## 利用側 SDK（static な入口 `kuroco`）
+`src/sdk.ts`。`@kuroco/runtime` の公開入口で、インスタンス化はできない。旧 API の `createKuroco`（v1/v2、`src/legacy.ts`）とは別の I/F で、配布アセットの登録と、登録済み agent の生成を受け持つ。
 
 ```ts
 import { kuroco } from '@kuroco/runtime'
@@ -66,7 +66,7 @@ kuroco.configure({ resolveSourceAccess: (url) => ({ allowed: url.startsWith('htt
 await kuroco.loadAgent('https://example.com/agent-a-darwin-arm64.tar.gz', { sha256 })
 
 kuroco.listAgents()            // ['agent-a']
-kuroco.agents['agent-a']       // { models: [{ key, value }], defaultModel }
+kuroco.agents['agent-a']       // { models: [{ key, value, contextWindow? }], defaultModel }
 const agent = await kuroco.createAgent('agent-a', { cwd })
 const model = agent['Model A']()
 for await (const m of model.query({ prompt: 'hello' })) { /* kind で分岐 */ }

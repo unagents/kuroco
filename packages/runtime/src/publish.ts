@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { KurocoError } from '@kuroco/contract'
+import { KurocoError } from '@kuroco/contract/dist/src/internal.js'
 import type { PackFile } from './tar.js'
 
 /** 公開（退避と rename）を試みる回数の上限。別の準備（別プロセスを含む）と重なった時だけ 2 回目以降に進む。 */

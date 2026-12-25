@@ -5,8 +5,10 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { gzipSync } from 'node:zlib'
-import { validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
-import { githubLatestReleaseUrl, kuroco, type PlacementOptions } from '../src/index.js'
+import { MESSAGE_KINDS, validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
+import { kuroco, type PlacementOptions } from '../src/index.js'
+import { githubLatestReleaseUrl } from '../src/sdk.js'
+import * as runtimeEntry from '../src/index.js'
 import { runAll, test } from './harness.js'
 import { makeTar, startServer, type TarEntry } from './util.js'
 
@@ -663,6 +665,50 @@ test('sdk: 解放は自分が排他作成した lock（同じ inode）だけ。�
   assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
   assert.equal(existsSync(lock), false)
 }, { skip: process.platform === 'win32' ? 'no mkfifo on win32' : false })
+
+test('sdk: 公開入口の実行時 export は kuroco だけ。旧 API は入口に無く、kuroco はインスタンス化できない', async () => {
+  assert.deepEqual(Object.keys(runtimeEntry).sort(), ['kuroco'])
+  // @ts-expect-error 旧 API（createKuroco）は公開入口の型にも無い
+  assert.equal(runtimeEntry.createKuroco, undefined)
+  assert.throws(() => new (kuroco as unknown as new () => unknown)(), (e: unknown) => codeOf(e) === 'not_constructible')
+  assert.equal(Object.isFrozen(kuroco), true)
+  assert.equal(Object.isFrozen(kuroco.prototype), true)
+})
+
+test('sdk: contextWindow は配布 manifest から agents の ModelInfo へ届く。省いた model には付かず、正の安全な整数でなければ invalid_manifest', async () => {
+  fresh()
+  const models = [{ key: 'Model A', value: 'model_a', contextWindow: 200000 }, { key: 'Model A (alias)', value: 'model_a' }]
+  const a = asset('t25', '1.0.0', [A], { manifest: (m) => { (m.agents['agent-a'] as { models: unknown }).models = models } })
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  assert.deepEqual(kuroco.agents['agent-a']?.models, models)
+  const bads: unknown[] = [0, -1, 1.5, '200000', Number.MAX_SAFE_INTEGER + 1, null]
+  for (const [i, bad] of bads.entries()) {
+    fresh()
+    const b = asset('t26x' + String(i), '1.0.0', [A], { manifest: (m) => { (m.agents['agent-a'] as { models: unknown }).models = [{ key: 'Model A', value: 'model_a', contextWindow: bad }, { key: 'Model A (alias)', value: 'model_a' }] } })
+    await rejects(() => kuroco.loadAgent(b.url, { sha256: b.sha256 }), 'invalid_manifest')
+  }
+})
+
+test('sdk: 9 種の message は種別を保って利用側へ届き、maxTurns は plugin へ渡る。不正な maxTurns は invalid_options', async () => {
+  fresh()
+  const a = asset('t27', '1.0.0', [A])
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  const got = await drive('agent-a', { maxTurns: 3 }, 'kinds')
+  assert.equal(got.length, MESSAGE_KINDS.length)
+  assert.deepEqual(kinds(got).sort(), [...MESSAGE_KINDS].map(String).sort())
+  const last = got[got.length - 1]
+  assert.ok(last?.kind === 'result' && last.type === 'success')
+  const tail = last as unknown as { finalText?: string; usage?: { contextWindow?: number } }
+  assert.equal(tail.finalText, '3')
+  assert.equal(tail.usage?.contextWindow, 200000)
+  const seen = JSON.parse(texts(await drive('agent-a', { maxTurns: 7 }, 'options'))[0] as string) as { maxTurns?: number }
+  assert.equal(seen.maxTurns, 7)
+  const none = JSON.parse(texts(await drive('agent-a', {}, 'options'))[0] as string) as { maxTurns?: number }
+  assert.equal('maxTurns' in none, false)
+  for (const bad of [0, -1, 1.5, '3', Number.MAX_SAFE_INTEGER + 1] as unknown[]) {
+    await rejects(async () => { const ag = await kuroco.createAgent('agent-a', { maxTurns: bad } as unknown as Options); ag['Model A']!() }, 'invalid_options')
+  }
+})
 
 const failed = await runAll()
 await server.close()

@@ -7,14 +7,14 @@ import {
   ASSET_MANIFEST_FILE, IssueCollector, KurocoError, PLUGIN_ID_PATTERN, SHA256_PATTERN, VERSION_PATTERN,
   checkAssetModels, checkOptions, isModelExport, isObject, isReservedName, validateAssetManifest,
   type Model, type Options,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 import { isObj, type ResolveSourceAccess } from './config.js'
 import { checkHttpsUrl, errText, fetchAllowed } from './fetch.js'
 import { publishPack } from './publish.js'
 import { gunzipLimited, parseTar } from './tar.js'
 
 export type ModelKey = string
-export type ModelInfo = { key: string; value: string }
+export type ModelInfo = { key: string; value: string; contextWindow?: number }
 export type AgentInfo = { models: readonly ModelInfo[]; defaultModel: ModelKey }
 /** key ごとの、options を束縛済みのモデル生成関数。 */
 export type AgentExports = Record<ModelKey, () => Model>
@@ -381,4 +381,18 @@ function createSdk(): KurocoSDK {
 }
 
 /** 利用側の入口（singleton）。import しただけでは通信も plugin のコードの実行もしない。 */
-export const kuroco: KurocoSDK = createSdk()
+const sdk = createSdk()
+
+/** 利用側の静的入口。インスタンス化はできない。import しただけでは通信も plugin のコードの実行もしない。 */
+export class kuroco {
+  private constructor() { throw new KurocoError('unsupported', 'not_constructible', 'kuroco is a static entry and cannot be instantiated') }
+  /** 読み取り専用の照会。管理用 manifest を毎回読む（import はしない）。 */
+  static get agents(): Readonly<Record<string, AgentInfo>> { return sdk.agents }
+  static listAgents(): string[] { return sdk.listAgents() }
+  static createAgent(name: string, options: Options): Promise<AgentExports> { return sdk.createAgent(name, options) }
+  static loadAgent(url: string, options?: LoadAgentOptions): Promise<void> { return sdk.loadAgent(url, options) }
+  static removeAgent(name: string, placement?: PlacementOptions): Promise<void> { return sdk.removeAgent(name, placement) }
+  static configure(config: SdkConfig): void { sdk.configure(config) }
+}
+Object.freeze(kuroco.prototype)
+Object.freeze(kuroco)

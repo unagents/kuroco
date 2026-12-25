@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import {
   KurocoError, MESSAGE_KINDS, defineModel, isModelExport, validateAssetManifest, validateMessage,
   type CanUseTool, type Message, type MessageWriter, type Options, type PromptBlock, type PromptInput,
-} from '../src/index.js'
+} from '../src/internal.js'
+import * as pub from '../src/index.js'
 import { runAll, test } from './harness.js'
 
 const collect = async (it: AsyncIterable<Message>): Promise<Message[]> => { const out: Message[] = []; for await (const m of it) out.push(m); return out }
@@ -460,6 +461,64 @@ test('framework: 同じターンで重なった abort()・return() は止める�
   await a4
   assert.equal((await it2.next()).value?.kind, 'result')
   assert.equal((await it2.next()).done, true)
+})
+
+const PUBLIC_EXPORTS = ['KurocoError', 'MESSAGE_KINDS', 'defineModel', 'validateMessage']
+const ALL_OPTION_KEYS = [
+  'resume', 'sessionId', 'systemPrompt', 'permissionMode', 'mcpServers', 'cwd', 'env', 'allowedTools', 'disallowedTools',
+  'sandbox', 'outputFormat', 'maxTurns', 'canUseTool',
+]
+
+test('public: @kuroco/contract の公開入口は列挙した export だけで、内部 helper と旧 API を出さない', () => {
+  assert.deepEqual(Object.keys(pub).sort(), PUBLIC_EXPORTS)
+  assert.equal(pub.defineModel, defineModel)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.checkOptions, undefined)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.isModelExport, undefined)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.validateAssetManifest, undefined)
+  // @ts-expect-error 旧 API の検査は公開入口に無い
+  assert.equal(pub.validateVersionList, undefined)
+})
+
+test('framework: Options は 13 キーを宣言した型どおりの形だけで受け入れ、maxTurns は正の安全な整数だけを通す', async () => {
+  const bads: unknown[] = [
+    { resume: 1 }, { sessionId: 1 }, { permissionMode: 1 }, { cwd: 1 },
+    { allowedTools: 'Bash' }, { allowedTools: [1] }, { disallowedTools: [null] },
+    { systemPrompt: 1 }, { systemPrompt: { type: 'text', preset: 'p' } }, { systemPrompt: { type: 'preset' } },
+    { systemPrompt: { type: 'preset', preset: 'p', append: 1 } },
+    { mcpServers: [] }, { mcpServers: 'x' }, { env: [] }, { env: { A: 1 } },
+    { maxTurns: 0 }, { maxTurns: -1 }, { maxTurns: 1.5 }, { maxTurns: '3' }, { maxTurns: Number.NaN },
+    { maxTurns: Number.MAX_SAFE_INTEGER + 1 }, { model: 'x' }, { maxTokens: 1 },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const canUseTool: CanUseTool = async () => ({ behavior: 'deny', message: 'no' })
+  const all: Options = {
+    resume: 'r', sessionId: 's', systemPrompt: { type: 'preset', preset: 'p', append: 'a' }, permissionMode: 'default', mcpServers: {},
+    cwd: '/x', env: { A: '1', B: undefined }, allowedTools: ['Bash'], disallowedTools: [], sandbox: {}, outputFormat: {}, maxTurns: 3, canUseTool,
+  }
+  let seen: Options | undefined
+  defineModel((o) => { seen = o; return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })(all)
+  assert.ok(seen !== undefined)
+  assert.deepEqual(Object.keys(seen).sort(), [...ALL_OPTION_KEYS].sort())
+  assert.equal(seen.maxTurns, 3)
+  assert.equal(seen.canUseTool, canUseTool)
+  assert.equal(seen.systemPrompt === 'x', false)
+  defineModel(() => ({ query: async () => { /* 同上 */ }, abort: async () => { /* 同上 */ } }))({ systemPrompt: 'plain', maxTurns: 1 })
+})
+
+test('asset manifest: models の contextWindow は省略可で、正の安全な整数だけを受け入れる', () => {
+  const make = (model: Record<string, unknown>): unknown => ({ version: '1.0.0', agents: { 'agent-a': { entry: './agent-a.mjs', models: [model], defaultModel: 'Model A' } } })
+  const withCw = validateAssetManifest(make({ key: 'Model A', value: 'model-a', contextWindow: 200000 }))
+  assert.ok(withCw.ok)
+  assert.equal(withCw.value.agents['agent-a']?.models[0]?.contextWindow, 200000)
+  const without = validateAssetManifest(make({ key: 'Model A', value: 'model-a' }))
+  assert.ok(without.ok)
+  assert.equal('contextWindow' in (without.value.agents['agent-a']?.models[0] ?? {}), false)
+  for (const cw of [0, -1, 1.5, '200000', null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(validateAssetManifest(make({ key: 'Model A', value: 'model-a', contextWindow: cw })).ok, false, `contextWindow ${String(cw)}`)
+  }
 })
 
 const failed = await runAll()

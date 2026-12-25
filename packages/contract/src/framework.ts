@@ -46,12 +46,14 @@ export interface Options {
   disallowedTools?: string[]
   sandbox?: unknown
   outputFormat?: unknown
+  /** 1 実行要求の中での、実行先のモデル呼出回数の上限。正の安全な整数。強制できない plugin は明示して拒否する。 */
+  maxTurns?: number
   canUseTool?: CanUseTool
 }
 
 export const OPTION_KEYS = [
   'resume', 'sessionId', 'systemPrompt', 'permissionMode', 'mcpServers', 'cwd', 'env', 'allowedTools', 'disallowedTools',
-  'sandbox', 'outputFormat', 'canUseTool',
+  'sandbox', 'outputFormat', 'maxTurns', 'canUseTool',
 ] as const satisfies ReadonlyArray<keyof Options>
 
 export interface Model {
@@ -129,6 +131,31 @@ export function checkOptions(options: unknown): Options {
     if (!(OPTION_KEYS as readonly string[]).includes(k)) throw new KurocoError('unsupported', 'invalid_options', `unknown option: ${k}`)
   }
   const o = options as Options
+  // 宣言した型どおりの形だけを受け入れる。値の集合（permissionMode の語彙など）は各 plugin が判断する。
+  const raw = options as Record<string, unknown>
+  const bad = (message: string): KurocoError => new KurocoError('unsupported', 'invalid_options', message)
+  for (const k of ['resume', 'sessionId', 'permissionMode', 'cwd'] as const) {
+    if (raw[k] !== undefined && typeof raw[k] !== 'string') throw bad(`${k} must be a string`)
+  }
+  for (const k of ['allowedTools', 'disallowedTools'] as const) {
+    const v = raw[k]
+    if (v !== undefined && (!Array.isArray(v) || v.some((x: unknown) => typeof x !== 'string'))) throw bad(`${k} must be an array of strings`)
+  }
+  const sp = raw.systemPrompt
+  if (sp !== undefined && typeof sp !== 'string') {
+    if (!isPlain(sp) || sp.type !== 'preset' || typeof sp.preset !== 'string' || (sp.append !== undefined && typeof sp.append !== 'string')) {
+      throw bad('systemPrompt must be a string or { type: \'preset\', preset, append? }')
+    }
+  }
+  if (raw.mcpServers !== undefined && !isPlain(raw.mcpServers)) throw bad('mcpServers must be an object')
+  const env = raw.env
+  if (env !== undefined && (!isPlain(env) || Object.values(env).some((x) => x !== undefined && typeof x !== 'string'))) {
+    throw bad('env must be an object of strings')
+  }
+  const turns: unknown = o.maxTurns
+  if (turns !== undefined && (typeof turns !== 'number' || !Number.isSafeInteger(turns) || turns <= 0)) {
+    throw new KurocoError('unsupported', 'invalid_options', 'maxTurns must be a positive safe integer')
+  }
   if (o.canUseTool !== undefined && typeof o.canUseTool !== 'function') {
     throw new KurocoError('unsupported', 'invalid_options', 'canUseTool must be a function')
   }

@@ -1,5 +1,5 @@
 import { request } from 'node:https'
-import { KurocoError } from '@kuroco/contract'
+import { KurocoError } from '@kuroco/contract/dist/src/internal.js'
 import { isObj, type ResolveSourceAccess, type SourceAccess } from './config.js'
 
 const REDIRECTS = new Set([301, 302, 303, 307, 308])

@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path'
-import { KurocoError, type LogEntry } from '@kuroco/contract'
+import { KurocoError, type LogEntry } from '@kuroco/contract/dist/src/internal.js'
 
 /** 圧縮・展開サイズ・件数の上限。すべて有限の正の整数で必須（仕様 §3）。 */
 export interface StoreLimits {

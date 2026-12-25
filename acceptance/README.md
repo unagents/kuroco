@@ -6,7 +6,8 @@
 2. repo の外（OS の一時ディレクトリ）にホストを置き、候補アーカイブだけを offline で入れる。repo のソースは参照しない
 3. 127.0.0.1 の試験用 HTTPS から合成パックを取得する。ストアも repo の外に置く
 4. 同じ `acceptance/host.mjs` を、Node と、`bun build --compile` で作った Bun 単体実行ファイルの両方で実行する。単体実行ファイルは `node_modules` の無い場所で動かす
-5. 結果を `artifacts/acceptance-result.json` に書く（`artifacts/` は git 管理外）
+5. 新しい公開 I/F（`kuroco`）の独立受入として、`acceptance/host-public.mjs` を同じ 2 通り（結果の label は `public-node`・`public-bun-standalone`）で実行する。こちらは正規入口（`@kuroco/runtime`・`@kuroco/contract`）だけを import する。4 の `host.mjs` は旧 API（`createKuroco`）の互換の証拠で、`@kuroco/runtime/dist/src/legacy.js` を直接 import する（この path は利用側・plugin 作者の入口ではない）
+6. 結果を `artifacts/acceptance-result.json` に書く（`artifacts/` は git 管理外）
 
 実秘密・実 API・実アカウントは使わない。
 
@@ -74,7 +75,7 @@ c-inpack 3 形の依存（どれも `"type": "module"`、置き場は `plugins/s
 - 変異確認（`mutation.mjs`）は、止める時に受入（`run.mjs`）へ SIGTERM を送って受入自身に子孫を止めさせ、猶予 5 秒内に終わらなければ受入のプロセスグループだけを SIGKILL する。`run.mjs` の子は別のプロセスグループで動くので、`run.mjs` が猶予内に signal を処理できなかった時は、その子が残り得る
 
 ## 変異確認
-`npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。build 出力（`packages/runtime/dist`）は読むだけで書き換えない。差し込んだ `index.js` は一時ディレクトリに作り、受入が repo の外へ入れた runtime の写し（一時ディレクトリの `node_modules/@kuroco/runtime`）だけを環境変数 `KUROCO_ACCEPT_RUNTIME_INDEX` で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られ、変異なしの時と SHA-256 が同じ事、受入が写しをその中身で差し替えたという記録（結果ファイルの `runtimeIndexOverride`）も検査する。この記録は「差し替えた」事までで、ホストがその写しを読んだ事は、該当の検査が落ちる事で確かめる。受入の出力先（`KUROCO_ACCEPT_ART`）と、受入が使う一時ディレクトリ（`TMPDIR`）は、この確認の一時ディレクトリの中にし、`artifacts/` は書き換えない。受入は別のプロセスグループで動かし、時限切れ（既定 600 秒、`KUROCO_MUTATION_RUN_TIMEOUT_MS`）・SIGINT・SIGTERM・SIGHUP の時は子孫ごと止める。一時ディレクトリは終わりにも中断の時にも消し、実際に存在しない事を確かめる。
+`npm run acceptance:mutation`（build の後に `acceptance/mutation.mjs`）は、build 済みの runtime の準備（`preparePlugin`）・照会（`listModels`）・`createAgent` にプラグイン入口の import を 1 か所ずつ差し込み、受入が Node と Bun 単体実行ファイルの両方で該当の検査（no plugin code）で落ちる事を確かめる。先に変異なしで通る事も確かめる。build 出力（`packages/runtime/dist`）は読むだけで書き換えない。差し込んだ file（既定は旧 API の実装が在る `legacy.js`）は一時ディレクトリに作り、受入が repo の外へ入れた runtime の写し（一時ディレクトリの `node_modules/@kuroco/runtime`）だけを環境変数 `KUROCO_ACCEPT_RUNTIME_INDEX` で差し替える。候補アーカイブ（tgz）は変異の無い build 出力から作られ、変異なしの時と SHA-256 が同じ事、受入が写しをその中身で差し替えたという記録（結果ファイルの `runtimeIndexOverride`）も検査する。この記録は「差し替えた」事までで、ホストがその写しを読んだ事は、該当の検査が落ちる事で確かめる。受入の出力先（`KUROCO_ACCEPT_ART`）と、受入が使う一時ディレクトリ（`TMPDIR`）は、この確認の一時ディレクトリの中にし、`artifacts/` は書き換えない。受入は別のプロセスグループで動かし、時限切れ（既定 600 秒、`KUROCO_MUTATION_RUN_TIMEOUT_MS`）・SIGINT・SIGTERM・SIGHUP の時は子孫ごと止める。一時ディレクトリは終わりにも中断の時にも消し、実際に存在しない事を確かめる。
 `listModels` と `createAgent` は同期なので、受入のホストはその検査の前に、ロードの記録が増えるまで上限つき（既定 2 秒、`KUROCO_ACCEPT_QUIET_MS`）で見張り、非同期に始まった import も検知する。
 
 結果（darwin / arm64、Node 24.16.0、Bun 1.3.13 単体実行ファイル）。変異なしでは Node・Bun 単体とも 42/42。

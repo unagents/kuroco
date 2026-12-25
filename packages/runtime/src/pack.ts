@@ -1,7 +1,7 @@
 import {
   KurocoError, targetKey, validateManifest, validatePackIndex,
   type PluginManifest, type SchemaIssue, type Target,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 
 /** パックのルート索引のファイル名。 */
 export const ROOT_INDEX = 'index.json'

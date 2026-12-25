@@ -7,7 +7,7 @@ import {
   resolveSettings, validateAgentInstanceShape, validateAgentPluginShape, validateEvent, validateManifest, validatePackIndex,
   validateRunHandleShape, validateVersionList, pluginInfoFromManifest, type AgentInstance, type Validation, type PluginManifest,
   type HostDeps, type Kuroco, type ModelInfo, type PreparedInfo,
-} from '../src/index.js'
+} from '../src/internal.js'
 
 interface InvalidFixture { description: string; expect: string[]; input?: unknown; inputJson?: string }
 
