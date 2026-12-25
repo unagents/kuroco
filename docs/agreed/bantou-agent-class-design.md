@@ -15,7 +15,7 @@ await kuroco.loadAgent(url, options?) // 取得・検証・配置・管理用man
 await kuroco.removeAgent(agentName, options?) // 管理用manifestから削除
 ```
 
-- Kurocoはsingleton。既定のmanifestPathとagentsDirを保持し、初期設定で上書きできる。loadAgent/removeAgentには同じ配置先を既定とするパスオプションを許容する。上書きした場合は利用側も同じ設定を明示して参照する（別台帳を暗黙に混ぜない）。
+- Kurocoはsingleton。配置先は `<baseDir>/.kuroco`（配下に agents.json と agents/ を管理する）。baseDir は親dirの絶対パスで、未指定なら起動時の作業dir。static configure(baseDir) で指定でき、`.kuroco` は Kuroco 側で付加する。loadAgent/removeAgentには同じ配置先を既定とする baseDir オプションを許容する。上書きした場合は利用側も同じ設定を明示して参照する（別台帳を暗黙に混ぜない）。
 - 配布元はrepo URLまたは明示的な配布アーカイブURL。repoから現在提供されるリリースの対象アセットを解決する。公開されている既存配布経路を用い、曖昧なら対象アセットを明示できる。履歴一覧を自作しない。versions.jsonは持たない。取得元・対象OS/CPU・digestの明示的な対応および取得許可が必要。実バイトを検証してから展開し、認可済み配布元以外を読まない。
 - アセットは1つのmanifest.jsonと1つ以上のエージェントのビルド済み入口（agent.mjs等）・依存ファイルを含む。asset自身のversionをmanifest.jsonに持つ。モデルのkeyは表示名兼参照キーで一意、valueは実モデル名（重複可）、defaultModelはkey。モデル定義は任意の `contextWindow`（トークン数）を持てる。設定情報の紐付けは既存仕様から必要なものだけを管理用manifestへ保持する。資格情報の実値は含めない。
 

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, utimesSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { MESSAGE_KINDS, validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
 import { kuroco, type ModelInfo, type PlacementOptions } from '../src/index.js'
-import { githubLatestReleaseUrl } from '../src/sdk.js'
+import { anonymousAccess, githubLatestReleaseUrl, setTestOverrides } from '../src/sdk.js'
 import * as runtimeEntry from '../src/index.js'
 import { runAll, test } from './harness.js'
 import { makeTar, startServer, type TarEntry } from './util.js'
@@ -62,12 +62,15 @@ function asset(tag: string, version: string, specs: Spec[], opt: AssetOpt = {}):
 }
 
 const allow = (url: string) => (url.startsWith(`${server.origin}/`) ? { allowed: true as const, ca: server.ca } : { allowed: false as const })
-type Place = Required<PlacementOptions>
-function place(): Place { const d = tmp('kuroco-sdk-'); return { manifestPath: join(d, 'agents.json'), agentsDir: join(d, 'agents') } }
+/** baseDir が公開 I/F の配置先。manifestPath・agentsDir は <baseDir>/.kuroco からの導出値（試験が中身を確かめるため）。 */
+type Place = Required<PlacementOptions> & { manifestPath: string; agentsDir: string }
+function place(): Place { const d = tmp('kuroco-sdk-'); return { baseDir: d, manifestPath: join(d, '.kuroco', 'agents.json'), agentsDir: join(d, '.kuroco', 'agents') } }
 /** 試験ごとに、空の配置先を singleton の設定にする。 */
 function fresh(): Place {
   const p = place()
-  kuroco.configure({ ...p, resolveSourceAccess: allow, resolveReleaseUrl: (repo) => `${repo}/releases/latest` })
+  kuroco.configure(p.baseDir)
+  setTestOverrides(null)
+  setTestOverrides({ resolveSourceAccess: allow, resolveReleaseUrl: (repo) => `${repo}/releases/latest` })
   return p
 }
 const snap = (p: Place): string => (existsSync(p.manifestPath) ? readFileSync(p.manifestPath, 'utf8') : '(none)')
@@ -237,10 +240,10 @@ test('sdk: digest の不正・未指定、許可の無い取得元、https 以�
   await rejects(() => kuroco.loadAgent(`${server.origin}/missing/x.tar.gz`, { sha256: a.sha256 }), 'http_status')
   assert.equal(snap(p), '(none)')
   assert.deepEqual(walk(p.agentsDir), [])
-  kuroco.configure({ resolveSourceAccess: () => ({ allowed: false }) })
+  setTestOverrides({ resolveSourceAccess: () => ({ allowed: false }) })
   await rejects(() => kuroco.loadAgent(a.url, { sha256: a.sha256 }), 'source_not_allowed')
   assert.equal(snap(p), '(none)')
-  kuroco.configure({ resolveSourceAccess: allow })
+  setTestOverrides({ resolveSourceAccess: allow })
   await kuroco.loadAgent(a.url, { sha256: a.sha256 })
   const before = snap(p)
   server.routes.set(a.path, { body: asset('t7b', '2.0.0', [A]).tgz })
@@ -298,17 +301,17 @@ test('sdk: 配置先の切替は明示した台帳だけを変え、既定の台
   const p = fresh()
   const other = place()
   const a = asset('t11', '1.0.0', [A, B])
-  await kuroco.loadAgent(a.url, { sha256: a.sha256, ...other })
+  await kuroco.loadAgent(a.url, { sha256: a.sha256, baseDir: other.baseDir })
   assert.deepEqual(kuroco.listAgents(), [])
   assert.equal(snap(p), '(none)')
   assert.deepEqual(walk(p.agentsDir), [])
   await rejects(() => kuroco.removeAgent('agent-b'), 'unknown_agent')
-  await kuroco.removeAgent('agent-b', other)
-  kuroco.configure(other)
+  await kuroco.removeAgent('agent-b', { baseDir: other.baseDir })
+  kuroco.configure(other.baseDir)
   assert.deepEqual(kuroco.listAgents(), ['agent-a'])
   assert.deepEqual(texts(await drive('agent-a', {}, 'moved')), ['t11|model_a||moved'])
-  await rejects(() => kuroco.loadAgent(a.url, { sha256: a.sha256, agentsDir: 'relative' }), 'invalid_config')
-  await rejects(() => kuroco.configure({ manifestPath: 'relative' }), 'invalid_config')
+  await rejects(() => kuroco.loadAgent(a.url, { sha256: a.sha256, baseDir: 'relative' }), 'invalid_config')
+  await rejects(() => kuroco.configure('relative'), 'invalid_config')
   await rejects(() => kuroco.configure({ other: 1 } as never), 'invalid_config')
 })
 
@@ -395,10 +398,10 @@ test('sdk: 不正なアセット（manifest・入口・パス・リンク）は�
   assert.equal(snap(p), '(none)')
   assert.deepEqual(kuroco.listAgents(), [])
   await rejects(async () => { const g = Buffer.from('not gzip'); server.routes.set('/raw/x.tar.gz', { body: g }); await kuroco.loadAgent(`${server.origin}/raw/x.tar.gz`, { sha256: sha(g) }) }, 'invalid_gzip')
-  kuroco.configure({ limits: { maxArchiveBytes: 64 } })
+  setTestOverrides({ limits: { maxArchiveBytes: 64 } })
   const big = asset('t15big', '1.0.0', [A])
   await rejects(() => kuroco.loadAgent(big.url, { sha256: big.sha256 }), 'archive_too_large')
-  kuroco.configure({ limits: { maxArchiveBytes: 1 << 24 } })
+  setTestOverrides({ limits: { maxArchiveBytes: 1 << 24 } })
   assert.equal(snap(p), '(none)')
 })
 
@@ -545,6 +548,8 @@ test('sdk: 更新が失敗しても lock を残さず、次の更新が通る', 
   const p = fresh()
   const a = asset('t21', '1.0.0', [A, B])
   const lock = `${p.manifestPath}.lock`
+  // 配置先の <baseDir>/.kuroco は初回の登録まで無いので、壊れた台帳を置く前に作る
+  mkdirSync(dirname(p.manifestPath), { recursive: true })
   writeFileSync(p.manifestPath, '{ broken')
   await rejects(() => kuroco.loadAgent(a.url, { sha256: a.sha256 }), 'invalid_registry')
   assert.equal(existsSync(lock), false)
@@ -565,7 +570,9 @@ test('sdk: 別プロセスどうしの並行する登録・削除でも台帳を
   writeFileSync(script, [
     `import { kuroco } from ${JSON.stringify(RUNTIME_URL)}`,
     `const j = JSON.parse(process.env.KUROCO_CHILD)`,
-    'kuroco.configure({ manifestPath: j.manifestPath, agentsDir: j.agentsDir, resolveSourceAccess: () => ({ allowed: true, ca: j.ca }), resolveReleaseUrl: (r) => r + "/releases/latest" })',
+    `import { setTestOverrides } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
+    'kuroco.configure(j.baseDir)',
+    'setTestOverrides({ resolveSourceAccess: () => ({ allowed: true, ca: j.ca }), resolveReleaseUrl: (r) => r + "/releases/latest" })',
     `await kuroco.loadAgent(j.url, { sha256: j.sha256 })`,
     `for (const n of j.remove) await kuroco.removeAgent(n)`,
   ].join(NL) + NL)
@@ -665,6 +672,50 @@ test('sdk: 解放は自分が排他作成した lock（同じ inode）だけ。�
   assert.deepEqual(kuroco.listAgents(), ['agent-a', 'agent-b'])
   assert.equal(existsSync(lock), false)
 }, { skip: process.platform === 'win32' ? 'no mkfifo on win32' : false })
+
+test('sdk: 既定の取得許可は匿名で、渡された URL から決まる範囲だけを許す', async () => {
+  const api = 'https://api.github.com/repos/o/r/releases/latest'
+  const gh = anonymousAccess(new URL('https://github.com/o/r'))
+  assert.deepEqual(await gh.resolve('https://github.com/o/r'), { allowed: true })
+  assert.deepEqual(await gh.resolve(api), { allowed: false })
+  gh.allow(api)
+  assert.deepEqual(await gh.resolve(api), { allowed: true })
+  assert.deepEqual(await gh.resolve('https://objects.githubusercontent.com/x'), { allowed: true })
+  assert.deepEqual(await gh.resolve('https://release-assets.githubusercontent.com/x'), { allowed: true })
+  assert.deepEqual(await gh.resolve('https://github.com/o/other'), { allowed: false })
+  assert.deepEqual(await gh.resolve('https://example.com/x'), { allowed: false })
+  // GitHub 以外の URL を直接渡した時は、その URL だけ。GitHub の asset 配信 host も許さない
+  const direct = anonymousAccess(new URL('https://example.com/a.tar.gz'))
+  assert.deepEqual(await direct.resolve('https://example.com/a.tar.gz'), { allowed: true })
+  assert.deepEqual(await direct.resolve('https://example.com/b.tar.gz'), { allowed: false })
+  assert.deepEqual(await direct.resolve('https://objects.githubusercontent.com/x'), { allowed: false })
+})
+
+test('sdk: configure を呼ばない時の配置先は、起動時の作業 dir の下の .kuroco', async () => {
+  fresh()
+  const cwd = tmp('kuroco-sdk-cwd-')
+  const script = join(tmp('kuroco-sdk-child-'), 'child.mjs')
+  writeFileSync(script, [
+    `import { kuroco } from ${JSON.stringify(new URL('../src/index.js', import.meta.url).href)}`,
+    `import { setTestOverrides } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
+    `const j = JSON.parse(process.env.KUROCO_CHILD)`,
+    'setTestOverrides({ resolveSourceAccess: () => ({ allowed: true, ca: j.ca }) })',
+    `await kuroco.loadAgent(j.url, { sha256: j.sha256 })`,
+  ].join(NL) + NL)
+  const ca: unknown = server.ca
+  const caText = Array.isArray(ca) ? ca.map(String).join(NL) : String(ca)
+  const a = asset('tcwd', '1.0.0', [A])
+  const r = await new Promise<{ code: number | null; err: string }>((resolve) => {
+    const child = spawn(process.execPath, [script], { cwd, stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, KUROCO_CHILD: JSON.stringify({ ca: caText, url: a.url, sha256: a.sha256 }) } })
+    let err = ''
+    child.stderr.on('data', (b: Buffer) => { err += b.toString('utf8') })
+    child.on('close', (code) => { resolve({ code, err }) })
+  })
+  assert.equal(r.code, 0, r.err.slice(0, 600))
+  const reg = JSON.parse(readFileSync(join(cwd, '.kuroco', 'agents.json'), 'utf8')) as { agents: Record<string, unknown> }
+  assert.deepEqual(Object.keys(reg.agents), ['agent-a'])
+  assert.equal(existsSync(join(cwd, '.kuroco', 'agents')), true)
+})
 
 test('sdk: 公開入口の実行時 export は kuroco だけ。旧 API は入口に無く、kuroco はインスタンス化できない', async () => {
   assert.deepEqual(Object.keys(runtimeEntry).sort(), ['kuroco'])
