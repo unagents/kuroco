@@ -207,7 +207,8 @@ function isolate(v: unknown, seen: Map<object, unknown>): unknown {
   if (!Array.isArray(v) && !isPlain(v)) return v
   const hit = seen.get(v)
   if (hit !== undefined) return hit
-  const out: Record<string, unknown> | unknown[] = Array.isArray(v) ? [] : {}
+  // 素の object は prototype 無しで複製する（入れ子でも Object.prototype 上の値を読ませない）
+  const out: Record<string, unknown> | unknown[] = Array.isArray(v) ? [] : (Object.create(null) as Record<string, unknown>)
   seen.set(v, out)
   for (const k of Object.keys(v)) {
     // 代入ではなく定義（__proto__ という key で prototype を差し替えさせない）

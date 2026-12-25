@@ -6,6 +6,15 @@ import {
 import * as pub from '../src/index.js'
 import { runAll, test } from './harness.js'
 
+/** checkOptions の返す値は入れ子の素の object も prototype 無し。比較用に通常の object へ写す（関数・class の instance は参照のまま）。 */
+function plain(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map((x: unknown) => plain(x))
+  if (typeof v !== 'object' || v === null || Object.getPrototypeOf(v) !== null) return v
+  const out: Record<string, unknown> = {}
+  for (const k of Object.keys(v)) out[k] = plain((v as Record<string, unknown>)[k])
+  return out
+}
+
 const collect = async (it: AsyncIterable<Message>): Promise<Message[]> => { const out: Message[] = []; for await (const m of it) out.push(m); return out }
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'KurocoError' ? String((e as { code?: unknown }).code) : `not a KurocoError: ${String(e)}`)
 async function rejects(run: () => unknown, code: string): Promise<void> {
@@ -556,7 +565,7 @@ test('framework: Options の permissionMode・mcpServers・sandbox・outputForma
   assert.ok(seen !== undefined)
   // 最上位は prototype の無い object で渡る（中身は同じ）
   assert.equal(Object.getPrototypeOf(seen), null)
-  assert.deepEqual({ ...seen }, good)
+  assert.deepEqual(plain(seen), good)
   // class の instance（SDK の MCP server）は複製せず参照のまま渡る
   assert.equal((seen.mcpServers?.['e'] as { instance?: unknown }).instance, instance)
   for (const permissionMode of ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'] as const) exp({ permissionMode })
@@ -603,7 +612,7 @@ test('framework: sandbox の入れ子（network・filesystem・credentials）は
     },
   }
   exp(typed)
-  assert.deepEqual(last().sandbox, typed.sandbox)
+  assert.deepEqual(plain(last().sandbox), typed.sandbox)
   // SDK が拒否しない物は Kuroco も拒否しない: $strip / $loose の未知の key、ZodCatch の field の不正値
   const loose = {
     sandbox: {
@@ -612,7 +621,7 @@ test('framework: sandbox の入れ子（network・filesystem・credentials）は
     },
   }
   exp(loose as unknown as Options)
-  assert.deepEqual(last().sandbox, loose.sandbox)
+  assert.deepEqual(plain(last().sandbox), loose.sandbox)
   assert.equal(got.length, 2)
 })
 
@@ -635,10 +644,19 @@ test('framework: options の最上位は素の object だけ。継承した値�
     // plugin が受け取った値から読んでも、Object.prototype 上の値は現れない
     assert.equal(last().maxTurns, undefined)
     assert.equal('maxTurns' in last(), false)
+    // 入れ子の素の object も prototype 無しで渡る（sandbox・mcpServers・env・outputFormat.schema から Object.prototype 上の値は読めない）
+    exp({ sandbox: { network: {} }, mcpServers: { a: { command: 'x' } }, env: { A: '1' }, outputFormat: { type: 'json_schema', schema: {} } })
+    const o = last() as unknown as Record<string, unknown>
+    const at = (v: unknown, k: string): unknown => (v as Record<string, unknown>)[k]
+    for (const n of [o.sandbox, at(o.sandbox, 'network'), o.mcpServers, at(o.mcpServers, 'a'), o.env, at(o.outputFormat, 'schema')]) {
+      assert.ok(typeof n === 'object' && n !== null)
+      assert.equal(Object.getPrototypeOf(n), null)
+      assert.equal(at(n, 'maxTurns'), undefined)
+    }
   } finally {
     delete (Object.prototype as { maxTurns?: unknown }).maxTurns
   }
-  assert.equal(got.length, 2)
+  assert.equal(got.length, 3)
 })
 
 test('asset manifest: models の contextWindow は省略可で、正の安全な整数だけを受け入れる', () => {
