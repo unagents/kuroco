@@ -33,19 +33,58 @@ export type CanUseTool = (
   toolName: string, input: Record<string, unknown>, request: { toolUseId?: string; title?: string; suggestions?: unknown[] },
 ) => Promise<PermissionResult>
 
+const PERMISSION_MODES = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'] as const
+/** Claude Agent SDK の PermissionMode と同じ値域。 */
+export type PermissionMode = (typeof PERMISSION_MODES)[number]
+
+/** Claude Agent SDK の McpServerToolPolicy と同じ形。 */
+export interface McpServerToolPolicy {
+  name: string
+  permission_policy?: 'always_allow' | 'always_ask' | 'always_deny'
+  org_max_permission?: 'allow' | 'ask' | 'blocked'
+}
+export interface McpStdioServerConfig { type?: 'stdio'; command: string; args?: string[]; env?: Record<string, string>; timeout?: number; alwaysLoad?: boolean }
+export interface McpSSEServerConfig { type: 'sse'; url: string; headers?: Record<string, string>; tools?: McpServerToolPolicy[]; timeout?: number; alwaysLoad?: boolean }
+export interface McpHttpServerConfig { type: 'http'; url: string; headers?: Record<string, string>; tools?: McpServerToolPolicy[]; timeout?: number; alwaysLoad?: boolean }
+/** 同一 process の MCP server。instance は複製せず参照のまま plugin へ渡す。 */
+export interface McpSdkServerConfig { type: 'sdk'; name: string; instance: object; tools?: McpServerToolPolicy[]; timeout?: number }
+/** Claude Agent SDK の McpServerConfig と同じ判別共用体（stdio / sse / http / sdk）。 */
+export type McpServerConfig = McpStdioServerConfig | McpSSEServerConfig | McpHttpServerConfig | McpSdkServerConfig
+
+/** Claude Agent SDK の SandboxSettings の最上位。SDK と同じく、ここに無い key と入れ子の中身は検査せず、実行先が解釈する。 */
+export interface SandboxSettings {
+  enabled?: boolean
+  failIfUnavailable?: boolean
+  autoAllowBashIfSandboxed?: boolean
+  allowUnsandboxedCommands?: boolean
+  allowNewRepositories?: boolean
+  enableWeakerNetworkIsolation?: boolean
+  allowAppleEvents?: boolean
+  allowManagedExcludedCommandsOnly?: boolean
+  network?: Record<string, unknown>
+  filesystem?: Record<string, unknown>
+  credentials?: Record<string, unknown>
+  excludedCommands?: string[]
+  ripgrep?: { command: string; args?: string[] }
+  [key: string]: unknown
+}
+
+/** Claude Agent SDK の OutputFormat と同じ形（json_schema だけ）。 */
+export interface OutputFormat { type: 'json_schema'; schema: Record<string, unknown> }
+
 /** 共通 options。未対応の項目は各 plugin が明示する（notice か失敗）。モデルの指定はここに入れない。 */
 export interface Options {
   resume?: string
   sessionId?: string
   systemPrompt?: string | { type: 'preset'; preset: string; append?: string }
-  permissionMode?: string
-  mcpServers?: Record<string, unknown>
+  permissionMode?: PermissionMode
+  mcpServers?: Record<string, McpServerConfig>
   cwd?: string
   env?: Record<string, string | undefined>
   allowedTools?: string[]
   disallowedTools?: string[]
-  sandbox?: unknown
-  outputFormat?: unknown
+  sandbox?: SandboxSettings
+  outputFormat?: OutputFormat
   /** 1 実行要求の中での、実行先のモデル呼出回数の上限。正の安全な整数。強制できない plugin は明示して拒否する。 */
   maxTurns?: number
   canUseTool?: CanUseTool
@@ -122,44 +161,126 @@ function isolate(v: unknown, seen: Map<object, unknown>): unknown {
   return Object.freeze(out)
 }
 
-/** options の形を検査し、深く複製して凍結した値を返す（呼び出し側の後からの変更・別の生成との共有を、入れ子の env・mcpServers 等まで断つ）。 */
+const own = (o: Record<string, unknown>, k: string): unknown => (Object.prototype.hasOwnProperty.call(o, k) ? o[k] : undefined)
+const isStrings = (v: unknown): boolean => Array.isArray(v) && v.every((x: unknown) => typeof x === 'string')
+const isFiniteNumber = (v: unknown): boolean => typeof v === 'number' && Number.isFinite(v)
+const isBool = (v: unknown): boolean => typeof v === 'boolean'
+function isStringMap(v: unknown): boolean {
+  if (!isPlain(v)) return false
+  const o: Record<string, unknown> = v
+  return Object.keys(o).every((k) => typeof o[k] === 'string')
+}
+const extraKey = (o: Record<string, unknown>, keys: readonly string[]): string | undefined => Object.keys(o).find((k) => !keys.includes(k))
+const TOOL_POLICIES: readonly unknown[] = ['always_allow', 'always_ask', 'always_deny']
+const ORG_MAX: readonly unknown[] = ['allow', 'ask', 'blocked']
+function isToolPolicy(t: unknown): boolean {
+  if (!isPlain(t)) return false
+  if (extraKey(t, ['name', 'permission_policy', 'org_max_permission']) !== undefined || typeof own(t, 'name') !== 'string') return false
+  const pp = own(t, 'permission_policy')
+  const om = own(t, 'org_max_permission')
+  return (pp === undefined || TOOL_POLICIES.includes(pp)) && (om === undefined || ORG_MAX.includes(om))
+}
+const isToolPolicies = (v: unknown): boolean => Array.isArray(v) && v.every(isToolPolicy)
+
+/** mcpServers の 1 件が McpServerConfig の形でなければ、理由を返す。 */
+function mcpServerError(v: unknown): string | undefined {
+  if (!isPlain(v)) return 'must be an object'
+  const o: Record<string, unknown> = v
+  const type = own(o, 'type')
+  const opt = (k: string, ok: (x: unknown) => boolean): boolean => own(o, k) === undefined || ok(own(o, k))
+  const str = (k: string): boolean => typeof own(o, k) === 'string'
+  let keys: readonly string[]
+  let ok: boolean
+  if (type === undefined || type === 'stdio') {
+    keys = ['type', 'command', 'args', 'env', 'timeout', 'alwaysLoad']
+    ok = str('command') && opt('args', isStrings) && opt('env', isStringMap) && opt('timeout', isFiniteNumber) && opt('alwaysLoad', isBool)
+  } else if (type === 'sse' || type === 'http') {
+    keys = ['type', 'url', 'headers', 'tools', 'timeout', 'alwaysLoad']
+    ok = str('url') && opt('headers', isStringMap) && opt('tools', isToolPolicies) && opt('timeout', isFiniteNumber) && opt('alwaysLoad', isBool)
+  } else if (type === 'sdk') {
+    keys = ['type', 'name', 'instance', 'tools', 'timeout']
+    const inst = own(o, 'instance')
+    ok = str('name') && typeof inst === 'object' && inst !== null && opt('tools', isToolPolicies) && opt('timeout', isFiniteNumber)
+  } else {
+    return 'has an unsupported type (expected stdio, sse, http or sdk)'
+  }
+  const extra = extraKey(o, keys)
+  if (extra !== undefined) return 'has an unknown key: ' + extra
+  return ok ? undefined : 'does not match the ' + (type === undefined ? 'stdio' : String(type)) + ' server config'
+}
+
+const SANDBOX_BOOLEANS = [
+  'enabled', 'failIfUnavailable', 'autoAllowBashIfSandboxed', 'allowUnsandboxedCommands', 'allowNewRepositories',
+  'enableWeakerNetworkIsolation', 'allowAppleEvents', 'allowManagedExcludedCommandsOnly',
+] as const
+
+/** sandbox が SandboxSettings の最上位の形でなければ、理由を返す。 */
+function sandboxError(v: unknown): string | undefined {
+  if (!isPlain(v)) return 'must be an object'
+  const o: Record<string, unknown> = v
+  for (const k of SANDBOX_BOOLEANS) if (own(o, k) !== undefined && !isBool(own(o, k))) return k + ' must be a boolean'
+  for (const k of ['network', 'filesystem', 'credentials']) if (own(o, k) !== undefined && !isPlain(own(o, k))) return k + ' must be an object'
+  if (own(o, 'excludedCommands') !== undefined && !isStrings(own(o, 'excludedCommands'))) return 'excludedCommands must be an array of strings'
+  const rg = own(o, 'ripgrep')
+  if (rg !== undefined && !(isPlain(rg) && typeof own(rg, 'command') === 'string' && (own(rg, 'args') === undefined || isStrings(own(rg, 'args'))))) {
+    return 'ripgrep must be { command, args? }'
+  }
+  return undefined
+}
+
+/**
+ * options の形を検査し、深く複製して凍結した値を返す（呼び出し側の後からの変更・別の生成との共有を、入れ子の env・mcpServers 等まで断つ）。
+ * 最上位は素の object だけを受け入れ、自身の列挙可能な key だけを写してから検査する（prototype 経由の値は読まず、渡さない）。
+ */
 export function checkOptions(options: unknown): Options {
-  if (typeof options !== 'object' || options === null || Array.isArray(options)) {
-    throw new KurocoError('unsupported', 'invalid_options', 'options must be an object')
-  }
-  for (const k of Object.keys(options)) {
-    if (!(OPTION_KEYS as readonly string[]).includes(k)) throw new KurocoError('unsupported', 'invalid_options', `unknown option: ${k}`)
-  }
-  const o = options as Options
-  // 宣言した型どおりの形だけを受け入れる。値の集合（permissionMode の語彙など）は各 plugin が判断する。
-  const raw = options as Record<string, unknown>
   const bad = (message: string): KurocoError => new KurocoError('unsupported', 'invalid_options', message)
-  for (const k of ['resume', 'sessionId', 'permissionMode', 'cwd'] as const) {
-    if (raw[k] !== undefined && typeof raw[k] !== 'string') throw bad(`${k} must be a string`)
+  if (!isPlain(options)) throw bad('options must be a plain object')
+  const raw = Object.create(null) as Record<string, unknown>
+  for (const k of Object.keys(options)) {
+    if (!(OPTION_KEYS as readonly string[]).includes(k)) throw bad('unknown option: ' + k)
+    Object.defineProperty(raw, k, { value: options[k], enumerable: true, writable: true, configurable: true })
+  }
+  for (const k of ['resume', 'sessionId', 'cwd'] as const) {
+    if (raw[k] !== undefined && typeof raw[k] !== 'string') throw bad(k + ' must be a string')
+  }
+  if (raw.permissionMode !== undefined && !(PERMISSION_MODES as readonly unknown[]).includes(raw.permissionMode)) {
+    throw bad('permissionMode must be one of: ' + PERMISSION_MODES.join(', '))
   }
   for (const k of ['allowedTools', 'disallowedTools'] as const) {
-    const v = raw[k]
-    if (v !== undefined && (!Array.isArray(v) || v.some((x: unknown) => typeof x !== 'string'))) throw bad(`${k} must be an array of strings`)
+    if (raw[k] !== undefined && !isStrings(raw[k])) throw bad(k + ' must be an array of strings')
   }
   const sp = raw.systemPrompt
   if (sp !== undefined && typeof sp !== 'string') {
-    if (!isPlain(sp) || sp.type !== 'preset' || typeof sp.preset !== 'string' || (sp.append !== undefined && typeof sp.append !== 'string')) {
-      throw bad('systemPrompt must be a string or { type: \'preset\', preset, append? }')
+    if (!isPlain(sp) || own(sp, 'type') !== 'preset' || typeof own(sp, 'preset') !== 'string' || (own(sp, 'append') !== undefined && typeof own(sp, 'append') !== 'string')) {
+      throw bad('systemPrompt must be a string or a preset object ({ type, preset, append? })')
     }
   }
-  if (raw.mcpServers !== undefined && !isPlain(raw.mcpServers)) throw bad('mcpServers must be an object')
+  const mcp = raw.mcpServers
+  if (mcp !== undefined) {
+    if (!isPlain(mcp)) throw bad('mcpServers must be an object')
+    for (const name of Object.keys(mcp)) {
+      const why = mcpServerError(mcp[name])
+      if (why !== undefined) throw bad('mcpServers.' + name + ' ' + why)
+    }
+  }
   const env = raw.env
   if (env !== undefined && (!isPlain(env) || Object.values(env).some((x) => x !== undefined && typeof x !== 'string'))) {
     throw bad('env must be an object of strings')
   }
-  const turns: unknown = o.maxTurns
+  if (raw.sandbox !== undefined) {
+    const why = sandboxError(raw.sandbox)
+    if (why !== undefined) throw bad('sandbox: ' + why)
+  }
+  const of = raw.outputFormat
+  if (of !== undefined && !(isPlain(of) && extraKey(of, ['type', 'schema']) === undefined && own(of, 'type') === 'json_schema' && isPlain(own(of, 'schema')))) {
+    throw bad('outputFormat must be { type: json_schema, schema: object }')
+  }
+  const turns = raw.maxTurns
   if (turns !== undefined && (typeof turns !== 'number' || !Number.isSafeInteger(turns) || turns <= 0)) {
-    throw new KurocoError('unsupported', 'invalid_options', 'maxTurns must be a positive safe integer')
+    throw bad('maxTurns must be a positive safe integer')
   }
-  if (o.canUseTool !== undefined && typeof o.canUseTool !== 'function') {
-    throw new KurocoError('unsupported', 'invalid_options', 'canUseTool must be a function')
-  }
-  return isolate(o, new Map()) as Options
+  if (raw.canUseTool !== undefined && typeof raw.canUseTool !== 'function') throw bad('canUseTool must be a function')
+  return isolate(raw, new Map()) as Options
 }
 
 const badRequest = (message: string): KurocoError => new KurocoError('unsupported', 'invalid_request', message)

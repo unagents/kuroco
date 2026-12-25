@@ -496,7 +496,7 @@ test('framework: Options は 13 キーを宣言した型どおりの形だけで
   const canUseTool: CanUseTool = async () => ({ behavior: 'deny', message: 'no' })
   const all: Options = {
     resume: 'r', sessionId: 's', systemPrompt: { type: 'preset', preset: 'p', append: 'a' }, permissionMode: 'default', mcpServers: {},
-    cwd: '/x', env: { A: '1', B: undefined }, allowedTools: ['Bash'], disallowedTools: [], sandbox: {}, outputFormat: {}, maxTurns: 3, canUseTool,
+    cwd: '/x', env: { A: '1', B: undefined }, allowedTools: ['Bash'], disallowedTools: [], sandbox: {}, outputFormat: { type: 'json_schema', schema: {} }, maxTurns: 3, canUseTool,
   }
   let seen: Options | undefined
   defineModel((o) => { seen = o; return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })(all)
@@ -506,6 +506,81 @@ test('framework: Options は 13 キーを宣言した型どおりの形だけで
   assert.equal(seen.canUseTool, canUseTool)
   assert.equal(seen.systemPrompt === 'x', false)
   defineModel(() => ({ query: async () => { /* 同上 */ }, abort: async () => { /* 同上 */ } }))({ systemPrompt: 'plain', maxTurns: 1 })
+})
+
+test('framework: Options の permissionMode・mcpServers・sandbox・outputFormat は Claude Agent SDK 準拠の形だけを受け入れ、不正値を invalid_options で拒否する', async () => {
+  // 型でも拒否される 4 件（実行時にも拒否される）
+  // @ts-expect-error permissionMode は SDK の 6 値だけ
+  const t1: Options = { permissionMode: 'yolo' }
+  // @ts-expect-error http の MCP 設定は url が必須
+  const t2: Options = { mcpServers: { s: { type: 'http' } } }
+  // @ts-expect-error sandbox.enabled は boolean
+  const t3: Options = { sandbox: { enabled: 'yes' } }
+  // @ts-expect-error outputFormat は json_schema だけ
+  const t4: Options = { outputFormat: { type: 'text', schema: {} } }
+  const bads: unknown[] = [
+    t1, t2, t3, t4,
+    { permissionMode: '' }, { permissionMode: 'Default' },
+    { mcpServers: { s: 'x' } }, { mcpServers: { s: {} } }, { mcpServers: { s: { command: 1 } } },
+    { mcpServers: { s: { command: 'x', args: 'a' } } }, { mcpServers: { s: { command: 'x', env: { A: 1 } } } },
+    { mcpServers: { s: { command: 'x', url: 'http://h' } } }, { mcpServers: { s: { type: 'ws', url: 'ws://h' } } },
+    { mcpServers: { s: { type: 'sse' } } }, { mcpServers: { s: { type: 'sse', url: 'http://h', headers: { A: 1 } } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', timeout: '1' } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', tools: [{ name: 't', permission_policy: 'sometimes' }] } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', tools: [{ permission_policy: 'always_ask' }] } } },
+    { mcpServers: { s: { type: 'sdk', name: 'n' } } }, { mcpServers: { s: { type: 'sdk', name: 'n', instance: 'x' } } },
+    { sandbox: 'on' }, { sandbox: [] }, { sandbox: { network: 'open' } }, { sandbox: { excludedCommands: 'rm' } },
+    { sandbox: { ripgrep: { args: [] } } },
+    { outputFormat: 'json' }, { outputFormat: {} }, { outputFormat: { type: 'json_schema' } },
+    { outputFormat: { type: 'json_schema', schema: [] } }, { outputFormat: { type: 'json_schema', schema: {}, strict: true } },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  class Server { readonly tools = new Map<string, unknown>() }
+  const instance = new Server()
+  const good: Options = {
+    permissionMode: 'acceptEdits',
+    mcpServers: {
+      a: { command: 'node', args: ['s.js'], env: { A: '1' }, timeout: 5000, alwaysLoad: true },
+      b: { type: 'stdio', command: 'node' },
+      c: { type: 'sse', url: 'http://h/sse', headers: { A: 'b' } },
+      d: { type: 'http', url: 'http://h/mcp', tools: [{ name: 't', permission_policy: 'always_ask' }] },
+      e: { type: 'sdk', name: 'n', instance },
+    },
+    sandbox: { enabled: true, autoAllowBashIfSandboxed: false, network: { allowedDomains: ['example.com'] }, excludedCommands: ['docker'], ripgrep: { command: 'rg' }, futureKey: 1 },
+    outputFormat: { type: 'json_schema', schema: { type: 'object', properties: { a: { type: 'string' } } } },
+  }
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  exp(good)
+  const seen = got[0]
+  assert.ok(seen !== undefined)
+  assert.deepEqual(seen, good)
+  // class の instance（SDK の MCP server）は複製せず参照のまま渡る
+  assert.equal((seen.mcpServers?.['e'] as { instance?: unknown }).instance, instance)
+  for (const permissionMode of ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'] as const) exp({ permissionMode })
+  assert.equal(got.length, 7)
+})
+
+test('framework: options の最上位は素の object だけ。継承した値は読まず、自身の列挙可能な key だけを検査して渡す', async () => {
+  class Opts { cwd = '/x' }
+  const bads: unknown[] = [Object.create({ maxTurns: 3 }), Object.create({ model: 'x' }), new Opts(), new Map(), new Date(), [], 'x', 1, null, () => ({})]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  const last = (): Options => { const o = got[got.length - 1]; assert.ok(o !== undefined); return o }
+  // prototype の無い object は素の object として受け入れる
+  exp(Object.assign(Object.create(null) as Record<string, unknown>, { cwd: '/x', maxTurns: 2 }) as Options)
+  assert.deepEqual({ ...last() }, { cwd: '/x', maxTurns: 2 })
+  // Object.prototype に不正な値が在っても、自身の key でなければ検査にも結果にも現れない
+  Object.defineProperty(Object.prototype, 'maxTurns', { value: -1, configurable: true, enumerable: false, writable: true })
+  try {
+    exp({ cwd: '/y' })
+    assert.deepEqual(Object.keys(last()), ['cwd'])
+    assert.equal(Object.prototype.hasOwnProperty.call(last(), 'maxTurns'), false)
+  } finally {
+    delete (Object.prototype as { maxTurns?: unknown }).maxTurns
+  }
+  assert.equal(got.length, 2)
 })
 
 test('asset manifest: models の contextWindow は省略可で、正の安全な整数だけを受け入れる', () => {
