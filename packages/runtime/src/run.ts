@@ -1,7 +1,7 @@
 import {
   KurocoError, canTransition, validateEvent,
   type Failure, type RunEvent, type RunHandle, type RunState, type TerminalEvent, type TerminalStatus,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 import { errText } from './fetch.js'
 
 export interface RunOptions {

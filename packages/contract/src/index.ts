@@ -1,17 +1,14 @@
-export * from './version.js'
-export * from './result.js'
-export * from './errors.js'
-export * from './target.js'
-export * from './paths.js'
-export * from './manifest.js'
-export * from './versions.js'
-export * from './events.js'
-export * from './plugin.js'
-export * from './lifecycle.js'
-export * from './shape.js'
-export * from './v2.js'
-export * from './host-v2.js'
-export * from './host.js'
-export * from './messages.js'
-export * from './framework.js'
-export * from './asset.js'
+// 作者用 Framework の公開入口。ここに列挙した物だけが @kuroco/contract の公開 I/F。
+// 検査の内部 helper と旧 API（host / v2 / plugin）の型は internal.ts にあり、この入口からは公開しない。
+export { defineModel } from './framework.js'
+export type {
+  CanUseTool, MessageWriter, Model, ModelExport, Options, Payload, PermissionResult, PluginImplementation,
+  Prompt, PromptBlock, PromptInput, QueryContext,
+} from './framework.js'
+export { MESSAGE_KINDS, validateMessage } from './messages.js'
+export type {
+  AssistantBlockBody, AttachmentRef, ClientRef, ContextBody, Message, MessageKind, NoticeBody, ResultBody, RunErrorCode, RunUsage,
+  StatusBody, TaskBody, ToolCallBody, ToolResultBody, UserMessageBody,
+} from './messages.js'
+export { KurocoError } from './errors.js'
+export type { Failure, FailureCategory } from './errors.js'

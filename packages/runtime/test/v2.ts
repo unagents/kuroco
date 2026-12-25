@@ -3,7 +3,7 @@ import {
   negotiateStart,
   type AnswerResult, type ApprovalDecision, type ApprovalRequestV2, type HostRunHandleV2, type ModeCapabilityV2,
   type PluginRunHandleV2, type RunEventV2,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 import { createRunV2, type RunV2Options } from '../src/run2.js'
 
 /**

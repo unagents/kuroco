@@ -3,12 +3,12 @@
 Kuroco v1 の runtime（docs/specification.md §2〜§4）。取得・検証・版別ストア・実行時の契約検証・ESM ローダー・DI・ライフサイクル。依存は `@kuroco/contract` と Node 組み込みモジュールだけ。
 
 ```ts
-import { createKuroco } from '@kuroco/runtime'
-const kuroco = createKuroco({ store: { dir, limits }, resolveSourceAccess, log })
+import { kuroco } from '@kuroco/runtime' // 公開入口の実行時 export は kuroco だけ。使い方は下の「利用側 SDK」
 ```
 
 ## 構成
-- `src/index.ts` `createKuroco`（inspectSource / preparePlugin / listModels / createAgent）
+- `src/index.ts` 公開入口。`kuroco` と型だけを列挙する
+- `src/legacy.ts` 旧 API の `createKuroco`（inspectSource / preparePlugin / listModels / createAgent）。公開入口からは export しない。repo 内の試験と旧受入（`acceptance/host.mjs`）だけが使う
 - `src/fetch.ts` 許可済み HTTPS の取得（リダイレクトは各段で許可を取り直す）
 - `src/tar.ts` 上限つき gunzip と tar の検査（依存なし）
 - `src/pack.ts` 索引・manifest・入口の検証（コードは読み込まない）
@@ -56,25 +56,25 @@ npm run test:bun
 - 中断は強制停止ではない（§4）。`signal` の中断や interrupt を無視するプラグイン（import・`probe`・`start` が返らない物）では、`agent.start` は待ち続ける。runtime はプラグインの処理を打ち切らない
 - 承認要求の `requestId` の検証は「同じ agent で実行中の `requestId` の集合」に対して行う。`create(deps)` の依存は agent 単位で、run ごとには分かれない。同じ agent の別 run の id を渡す取り違えは runtime では防がず、プラグイン側の責任（§4「DI はサンドボックスではない」）。別の agent の id、実行中でない id は断る
 
-## 利用側 SDK（singleton `kuroco`）
-`src/sdk.ts`。上の `createKuroco`（v1/v2）とは別の I/F で、配布アセットの登録と、登録済み agent の生成を受け持つ。
+## 利用側 SDK（static な入口 `kuroco`）
+`src/sdk.ts`。`@kuroco/runtime` の公開入口で、インスタンス化はできない。旧 API の `createKuroco`（v1/v2、`src/legacy.ts`）とは別の I/F で、配布アセットの登録と、登録済み agent の生成を受け持つ。
 
 ```ts
 import { kuroco } from '@kuroco/runtime'
 
-kuroco.configure({ resolveSourceAccess: (url) => ({ allowed: url.startsWith('https://example.com/') }) })
+kuroco.configure('/abs/path/to/project') // 省くと起動時の作業 dir。配置先は <baseDir>/.kuroco
 await kuroco.loadAgent('https://example.com/agent-a-darwin-arm64.tar.gz', { sha256 })
 
 kuroco.listAgents()            // ['agent-a']
-kuroco.agents['agent-a']       // { models: [{ key, value }], defaultModel }
+kuroco.agents['agent-a']       // { models: [{ key, value, contextWindow? }], defaultModel }
 const agent = await kuroco.createAgent('agent-a', { cwd })
 const model = agent['Model A']()
 for await (const m of model.query({ prompt: 'hello' })) { /* kind で分岐 */ }
 await model.abort()
 ```
 
-- 既定の配置は `~/.kuroco/agents.json`（管理用 manifest）と `~/.kuroco/agents/<sha256>/`。`configure`、または `loadAgent`・`removeAgent` の `manifestPath`・`agentsDir` で変えられる（絶対 path）
-- 取得は `resolveSourceAccess` が許可した URL だけ。既定は全て不許可
+- 配置は `<baseDir>/.kuroco/agents.json`（管理用 manifest）と `<baseDir>/.kuroco/agents/<sha256>/`。`baseDir` は親 dir の絶対 path で、`.kuroco` は SDK が付ける。未指定なら起動時（module の読み込み時）の作業 dir。`configure(baseDir)`、または `loadAgent`・`removeAgent` の `baseDir` で変えられる。以下では `<baseDir>/.kuroco/agents.json` を `manifestPath`、`<baseDir>/.kuroco/agents` を `agentsDir` と書く（どちらも option の名前ではない）
+- 取得は匿名（認証ヘッダー・CA を付けない）で、`loadAgent` に渡した URL から決まる範囲だけを許す。渡した URL そのもの、GitHub の repo URL の時はその repo の `releases/latest` の API・`releases/download/` で始まる asset の URL・GitHub の asset 配信 host（`objects.githubusercontent.com`・`release-assets.githubusercontent.com`）。それ以外（別の URL への redirect を含む）は拒否する。利用側が取得許可を差し替える入口は無い。GitHub 以外の repo URL は未対応（アーカイブ URL を直接渡す）
 - `loadAgent` は取得・sha256 の検証・展開・配置の後に、管理用 manifest へ agent 名で merge する。plugin の code は読まない。`listAgents`・`agents` も読まない
 - 動的 import と options の束縛は `createAgent` の時に行う。モデルは manifest の key の名前の export で解決する（value の名前へは落とさない）
 - `createAgent` は import の前に毎回、台帳の entry が `agentsDir/<sha256>/` の下に在る通常 file で、途中に link が無い事を確かめる。外れていれば `load/entry_untrusted`。import の直後にも同じ検査を行うが、これは検出で、防止ではない（下の「信頼の境界と、実行前の検証の限界」）
@@ -82,11 +82,11 @@ await model.abort()
 
 ### 信頼の境界と、実行前の検証の限界
 - 信頼の前提: `agentsDir`・`manifestPath` と、その上位の dir へ書き込める主体は、全て信頼済みとして扱う。そこへ書ける主体は、入口や同梱 file の中身、台帳の entry を書き換えて、`createAgent` を呼ぶプロセスの権限で任意の code を実行させられる。SDK はこれを防がない
-- 所有者・権限: SDK は配置先・台帳・lock の所有者と権限を検査せず、変更もしない。`mkdir` で作る dir（`manifestPath` の上位、`agentsDir` とその下の作業用 dir、アーカイブの中の下位 dir）は呼び出したプロセスの umask に従う。配置先の `agentsDir/<sha256>/` 自体は `mkdtemp` で作った dir を rename した物で、mode は `0o700` から umask の分を落とした物になる（umask が所有者の bit を落とさなければ `0o700`。macOS の Node・Bun で umask 022 の時に実測。Windows は未確認）。台帳・lock・展開した file は mode `0o644` を指定して作る（umask でさらに絞られる）。他の利用者が書けない場所（既定の `~/.kuroco` の下など）に置き、その権限を保つのは利用側の責任。他の利用者が書ける dir の下には置かない
+- 所有者・権限: SDK は配置先・台帳・lock の所有者と権限を検査せず、変更もしない。`mkdir` で作る dir（`manifestPath` の上位、`agentsDir` とその下の作業用 dir、アーカイブの中の下位 dir）は呼び出したプロセスの umask に従う。配置先の `agentsDir/<sha256>/` 自体は `mkdtemp` で作った dir を rename した物で、mode は `0o700` から umask の分を落とした物になる（umask が所有者の bit を落とさなければ `0o700`。macOS の Node・Bun で umask 022 の時に実測。Windows は未確認）。台帳・lock・展開した file は mode `0o644` を指定して作る（umask でさらに絞られる）。他の利用者が書けない場所を `baseDir` に選び、その権限を保つのは利用側の責任。他の利用者が書ける dir の下には置かない
 - 実行前に行う検証: (1) `loadAgent` の時に、取得したアーカイブの実バイトの SHA-256 を照合する。(2) 展開の時に tar の entry を検査する（通常 file と dir だけ。link は拒否。件数・サイズの上限）。(3) `createAgent` の import の前に、台帳の entry が `agentsDir/<sha256>/` の下の通常 file で、途中に link が無い事を確かめる
 - 行わない検証: `createAgent` の時に、配置済みの file を再 hash しない。配置後の中身の書き換えは検出しない。dir 名の `<sha256>` はアーカイブの digest で、配置後の中身との一致を示さない
 - import の後の再検査は検出で、防止ではない: 検査から import までの間に入口が差し替えられた場合、差し替えられた code の最上位は import の時点で既に実行されている。再検査は、その時点で link・逸脱が残っていれば `load/entry_untrusted` で失敗にして生成関数を返さないだけで、実行済みの副作用は取り消さない。再検査の時点で元へ戻されていた差し替えは検出できない
-- plugin の code は隔離しない。`createAgent` を呼んだプロセスの中で、同じ権限で動く。digest の照合が示すのは「指定した digest のアーカイブである」事だけで、中身の安全ではない。digest と取得元（`resolveSourceAccess`）を決める利用側が、信頼できる配布物を選ぶ
+- plugin の code は隔離しない。`createAgent` を呼んだプロセスの中で、同じ権限で動く。digest の照合が示すのは「指定した digest のアーカイブである」事だけで、中身の安全ではない。digest と取得元の URL を決める利用側が、信頼できる配布物を選ぶ
 
 ### 配布アセットの作り方（pack）
 1. plugin を build し、入口（例 `agent.mjs`）と依存 file を 1 つの dir に揃える。配置先（`agentsDir/<sha256>/`）には `node_modules` が無いので、裸の指定（`'@kuroco/contract'`）の import は `createAgent` で `load/import_failed` になる。`@kuroco/contract` の build 済みの `dist/` と `package.json` を同じ dir（例 `vendor/contract/`）へ置き、入口からは相対 path（`./vendor/contract/dist/src/index.js`）で import する

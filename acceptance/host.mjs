@@ -1,8 +1,9 @@
 // 受入用のホスト。Node でも Bun 単体実行ファイルでも同じこのファイルを使う。
 // 候補アーカイブから入れた @kuroco/runtime だけを import し、repo のソースは参照しない。
+// ここで確かめるのは旧 API（createKuroco）。公開入口（@kuroco/runtime）からは外したので、保全先の legacy.js を直接 import する。
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { createKuroco } from '@kuroco/runtime'
+import { createKuroco } from './node_modules/@kuroco/runtime/dist/src/legacy.js'
 
 const cfg = JSON.parse(process.env.KUROCO_ACCEPT ?? '{}')
 const ca = readFileSync(cfg.caFile, 'utf8')

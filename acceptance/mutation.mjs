@@ -14,7 +14,9 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const ROOT = realpathSync(fileURLToPath(new URL('..', import.meta.url)))
-const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', 'index.js')
+// 変異の既定の対象。旧 API（createKuroco ほか）の実装は legacy.js に在り、index.js は新しい公開入口の再 export だけ
+const DEFAULT_FILE = 'legacy.js'
+const SOURCE = join(ROOT, 'packages', 'runtime', 'dist', 'src', DEFAULT_FILE)
 const LABELS = ['node', 'bun-standalone']
 const RUN_TIMEOUT_RAW = process.env.KUROCO_MUTATION_RUN_TIMEOUT_MS
 // 受けるのは 10 進の整数（数字だけ）。空文字・小数・符号つき・0x10・1e3 は拒否する（run.mjs の時限値と同じ規則）
@@ -78,11 +80,11 @@ const MUTATIONS = [
 
 if (!existsSync(SOURCE)) { console.error(`FAILED: ${SOURCE} が無い（先に npm run build）`); process.exit(1) }
 const original = readFileSync(SOURCE, 'utf8')
-// 変異ごとの対象 file（mu.file。dist/src の直下。省略時は index.js）の、変異前の中身
-const sourceOf = (f) => join(ROOT, 'packages', 'runtime', 'dist', 'src', f ?? 'index.js')
-const originals = new Map([['index.js', original]])
+// 変異ごとの対象 file（mu.file。dist/src の直下。省略時は legacy.js）の、変異前の中身
+const sourceOf = (f) => join(ROOT, 'packages', 'runtime', 'dist', 'src', f ?? DEFAULT_FILE)
+const originals = new Map([[DEFAULT_FILE, original]])
 for (const mu of MUTATIONS) {
-  const f = mu.file ?? 'index.js'
+  const f = mu.file ?? DEFAULT_FILE
   if (originals.has(f)) continue
   if (!existsSync(sourceOf(f))) { console.error(`FAILED: ${sourceOf(f)} が無い（先に npm run build）`); process.exit(1) }
   originals.set(f, readFileSync(sourceOf(f), 'utf8'))
@@ -186,7 +188,7 @@ try {
   if (!baseOk) { ok = false; console.log(base.tail) }
 
   for (const [i, mu] of MUTATIONS.entries()) {
-    const src = originals.get(mu.file ?? 'index.js')
+    const src = originals.get(mu.file ?? DEFAULT_FILE)
     const hits = src.match(new RegExp(mu.at.source, 'g')) ?? []
     if (hits.length !== 1) {
       ok = false
@@ -196,7 +198,7 @@ try {
     const mutated = src.replace(mu.at, (s) => mu.make(s))
     const file = join(TMP, `index-mutated-${i}.js`)
     writeFileSync(file, mutated)
-    const r = await runAcceptance(file, mu.file)
+    const r = await runAcceptance(file, mu.file ?? DEFAULT_FILE)
     // 受入が写しをこの中身で差し替えたという記録（結果ファイル）と、候補アーカイブが変異なしの時と同じである事。
     // 記録は「差し替えた」事までで、ホストがその写しを読んだ証明ではない。読んだ事は、該当の検査が落ちる事で確かめる
     const applied = r.result?.runtimeIndexOverride?.sha256 === sha(mutated)

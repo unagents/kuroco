@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import type { AgentPlugin, RunEvent, RunHandle } from '../src/index.js'
+import type { AgentPlugin, RunEvent, RunHandle } from '../src/internal.js'
 
 export const FIXTURES = fileURLToPath(new URL('../../fixtures/', import.meta.url))
 

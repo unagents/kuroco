@@ -2,8 +2,18 @@ import assert from 'node:assert/strict'
 import {
   KurocoError, MESSAGE_KINDS, defineModel, isModelExport, validateAssetManifest, validateMessage,
   type CanUseTool, type Message, type MessageWriter, type Options, type PromptBlock, type PromptInput,
-} from '../src/index.js'
+} from '../src/internal.js'
+import * as pub from '../src/index.js'
 import { runAll, test } from './harness.js'
+
+/** checkOptions の返す値は入れ子の素の object も prototype 無し。比較用に通常の object へ写す（関数・class の instance は参照のまま）。 */
+function plain(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map((x: unknown) => plain(x))
+  if (typeof v !== 'object' || v === null || Object.getPrototypeOf(v) !== null) return v
+  const out: Record<string, unknown> = {}
+  for (const k of Object.keys(v)) out[k] = plain((v as Record<string, unknown>)[k])
+  return out
+}
 
 const collect = async (it: AsyncIterable<Message>): Promise<Message[]> => { const out: Message[] = []; for await (const m of it) out.push(m); return out }
 const codeOf = (e: unknown): string => (typeof e === 'object' && e !== null && (e as { name?: unknown }).name === 'KurocoError' ? String((e as { code?: unknown }).code) : `not a KurocoError: ${String(e)}`)
@@ -460,6 +470,206 @@ test('framework: 同じターンで重なった abort()・return() は止める�
   await a4
   assert.equal((await it2.next()).value?.kind, 'result')
   assert.equal((await it2.next()).done, true)
+})
+
+const PUBLIC_EXPORTS = ['KurocoError', 'MESSAGE_KINDS', 'defineModel', 'validateMessage']
+const ALL_OPTION_KEYS = [
+  'resume', 'sessionId', 'systemPrompt', 'permissionMode', 'mcpServers', 'cwd', 'env', 'allowedTools', 'disallowedTools',
+  'sandbox', 'outputFormat', 'maxTurns', 'canUseTool',
+]
+
+test('public: @kuroco/contract の公開入口は列挙した export だけで、内部 helper と旧 API を出さない', () => {
+  assert.deepEqual(Object.keys(pub).sort(), PUBLIC_EXPORTS)
+  assert.equal(pub.defineModel, defineModel)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.checkOptions, undefined)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.isModelExport, undefined)
+  // @ts-expect-error 内部 helper は公開入口に無い
+  assert.equal(pub.validateAssetManifest, undefined)
+  // @ts-expect-error 旧 API の検査は公開入口に無い
+  assert.equal(pub.validateVersionList, undefined)
+})
+
+test('framework: Options は 13 キーを宣言した型どおりの形だけで受け入れ、maxTurns は正の安全な整数だけを通す', async () => {
+  const bads: unknown[] = [
+    { resume: 1 }, { sessionId: 1 }, { permissionMode: 1 }, { cwd: 1 },
+    { allowedTools: 'Bash' }, { allowedTools: [1] }, { disallowedTools: [null] },
+    { systemPrompt: 1 }, { systemPrompt: { type: 'text', preset: 'p' } }, { systemPrompt: { type: 'preset' } },
+    { systemPrompt: { type: 'preset', preset: 'p', append: 1 } },
+    { mcpServers: [] }, { mcpServers: 'x' }, { env: [] }, { env: { A: 1 } },
+    { maxTurns: 0 }, { maxTurns: -1 }, { maxTurns: 1.5 }, { maxTurns: '3' }, { maxTurns: Number.NaN },
+    { maxTurns: Number.MAX_SAFE_INTEGER + 1 }, { model: 'x' }, { maxTokens: 1 },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const canUseTool: CanUseTool = async () => ({ behavior: 'deny', message: 'no' })
+  const all: Options = {
+    resume: 'r', sessionId: 's', systemPrompt: { type: 'preset', preset: 'p', append: 'a' }, permissionMode: 'default', mcpServers: {},
+    cwd: '/x', env: { A: '1', B: undefined }, allowedTools: ['Bash'], disallowedTools: [], sandbox: {}, outputFormat: { type: 'json_schema', schema: {} }, maxTurns: 3, canUseTool,
+  }
+  let seen: Options | undefined
+  defineModel((o) => { seen = o; return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })(all)
+  assert.ok(seen !== undefined)
+  assert.deepEqual(Object.keys(seen).sort(), [...ALL_OPTION_KEYS].sort())
+  assert.equal(seen.maxTurns, 3)
+  assert.equal(seen.canUseTool, canUseTool)
+  assert.equal(seen.systemPrompt === 'x', false)
+  defineModel(() => ({ query: async () => { /* 同上 */ }, abort: async () => { /* 同上 */ } }))({ systemPrompt: 'plain', maxTurns: 1 })
+})
+
+test('framework: Options の permissionMode・mcpServers・sandbox・outputFormat は Claude Agent SDK 準拠の形だけを受け入れ、不正値を invalid_options で拒否する', async () => {
+  // 型でも拒否される 4 件（実行時にも拒否される）
+  // @ts-expect-error permissionMode は SDK の 6 値だけ
+  const t1: Options = { permissionMode: 'yolo' }
+  // @ts-expect-error http の MCP 設定は url が必須
+  const t2: Options = { mcpServers: { s: { type: 'http' } } }
+  // @ts-expect-error sandbox.enabled は boolean
+  const t3: Options = { sandbox: { enabled: 'yes' } }
+  // @ts-expect-error outputFormat は json_schema だけ
+  const t4: Options = { outputFormat: { type: 'text', schema: {} } }
+  const bads: unknown[] = [
+    t1, t2, t3, t4,
+    { permissionMode: '' }, { permissionMode: 'Default' },
+    { mcpServers: { s: 'x' } }, { mcpServers: { s: {} } }, { mcpServers: { s: { command: 1 } } },
+    { mcpServers: { s: { command: 'x', args: 'a' } } }, { mcpServers: { s: { command: 'x', env: { A: 1 } } } },
+    { mcpServers: { s: { command: 'x', url: 'http://h' } } }, { mcpServers: { s: { type: 'ws', url: 'ws://h' } } },
+    { mcpServers: { s: { type: 'sse' } } }, { mcpServers: { s: { type: 'sse', url: 'http://h', headers: { A: 1 } } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', timeout: '1' } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', tools: [{ name: 't', permission_policy: 'sometimes' }] } } },
+    { mcpServers: { s: { type: 'http', url: 'http://h', tools: [{ permission_policy: 'always_ask' }] } } },
+    { mcpServers: { s: { type: 'sdk', name: 'n' } } }, { mcpServers: { s: { type: 'sdk', name: 'n', instance: 'x' } } },
+    { sandbox: 'on' }, { sandbox: [] }, { sandbox: { network: 'open' } }, { sandbox: { excludedCommands: 'rm' } },
+    { sandbox: { ripgrep: { args: [] } } },
+    { outputFormat: 'json' }, { outputFormat: {} }, { outputFormat: { type: 'json_schema' } },
+    { outputFormat: { type: 'json_schema', schema: [] } }, { outputFormat: { type: 'json_schema', schema: {}, strict: true } },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  class Server { readonly tools = new Map<string, unknown>() }
+  const instance = new Server()
+  const good: Options = {
+    permissionMode: 'acceptEdits',
+    mcpServers: {
+      a: { command: 'node', args: ['s.js'], env: { A: '1' }, timeout: 5000, alwaysLoad: true },
+      b: { type: 'stdio', command: 'node' },
+      c: { type: 'sse', url: 'http://h/sse', headers: { A: 'b' } },
+      d: { type: 'http', url: 'http://h/mcp', tools: [{ name: 't', permission_policy: 'always_ask' }] },
+      e: { type: 'sdk', name: 'n', instance },
+    },
+    sandbox: { enabled: true, autoAllowBashIfSandboxed: false, network: { allowedDomains: ['example.com'] }, excludedCommands: ['docker'], ripgrep: { command: 'rg' }, futureKey: 1 },
+    outputFormat: { type: 'json_schema', schema: { type: 'object', properties: { a: { type: 'string' } } } },
+  }
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  exp(good)
+  const seen = got[0]
+  assert.ok(seen !== undefined)
+  // 最上位は prototype の無い object で渡る（中身は同じ）
+  assert.equal(Object.getPrototypeOf(seen), null)
+  assert.deepEqual(plain(seen), good)
+  // class の instance（SDK の MCP server）は複製せず参照のまま渡る
+  assert.equal((seen.mcpServers?.['e'] as { instance?: unknown }).instance, instance)
+  for (const permissionMode of ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'] as const) exp({ permissionMode })
+  assert.equal(got.length, 7)
+})
+
+test('framework: sandbox の入れ子（network・filesystem・credentials）は SDK に実在する field の型だけを検査し、未知の key と ZodCatch の field は拒否しない', async () => {
+  // 型でも拒否される 3 件（実行時にも拒否される）
+  // @ts-expect-error network.allowLocalPorts は number の配列
+  const t1: Options = { sandbox: { network: { allowLocalPorts: ['80'] } } }
+  // @ts-expect-error filesystem.deny の access は write だけ
+  const t2: Options = { sandbox: { filesystem: { deny: [{ path: '/x', access: 'read' }] } } }
+  // @ts-expect-error credentials.preset は none か standard
+  const t3: Options = { sandbox: { credentials: { preset: 'all' } } }
+  const bads: unknown[] = [
+    t1, t2, t3,
+    { sandbox: { network: { allowedDomains: 'example.com' } } }, { sandbox: { network: { allowLocalBinding: 1 } } },
+    { sandbox: { network: { httpProxyPort: '8080' } } }, { sandbox: { network: { allow: 'example.com' } } },
+    { sandbox: { network: { tlsTerminate: { excludeDomains: [1] } } } }, { sandbox: { network: { tlsTerminate: 'on' } } },
+    { sandbox: { filesystem: { allowWrite: '/x' } } }, { sandbox: { filesystem: { disabled: 'no' } } },
+    { sandbox: { filesystem: { allow: [1] } } }, { sandbox: { filesystem: { allow: [{}] } } },
+    { sandbox: { filesystem: { allow: [{ path: '/x', extra: 1 }] } } }, { sandbox: { filesystem: { ask: [{ path: '/x', yesLasts: 'request' }] } } },
+    { sandbox: { credentials: { files: {} } } }, { sandbox: { credentials: { allowPlaintextInject: 'yes' } } },
+    { sandbox: { credentials: { awsPairs: [{ accessKeyIdVar: 'A' }] } } }, { sandbox: { credentials: { sigv4: { streaming: 'allow' } } } },
+    { sandbox: { ignoreViolations: { git: '/x' } } }, { sandbox: { enableWeakerNestedSandbox: 1 } }, { sandbox: { allowNestedUserNamespaces: 'x' } },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  const last = (): Options => { const o = got[got.length - 1]; assert.ok(o !== undefined); return o }
+  // 型どおりの正例
+  const typed: Options = {
+    sandbox: {
+      network: {
+        covers: 'commands', allowedDomains: ['example.com'], allow: ['example.com', { domain: ['a.test'], access: 'read' }], deny: [{ domain: 'b.test', unless: ['c.test'] }],
+        allowLocalPorts: [8080], httpProxyPort: 3128, tlsTerminate: { excludeDomains: ['x.test'], onlyWhereNeeded: true },
+      },
+      filesystem: { allowWrite: ['/tmp'], allow: ['/a', { path: ['/b'] }], deny: [{ path: '/c', access: 'write' }], ask: [{ path: '/d', reason: 'r', yesLasts: 'session' }], disabled: false },
+      credentials: {
+        preset: 'standard', files: [{ path: '/k', mode: 'mask' }], envVars: [{ name: 'T', mode: 'deny' }],
+        awsPairs: [{ accessKeyIdVar: 'A', secretAccessKeyVar: 'S' }], sigv4: { streaming: 'deny' },
+      },
+      ignoreViolations: { git: ['/x'] }, enableWeakerNestedSandbox: false, allowNestedUserNamespaces: true, limits: 'network',
+    },
+  }
+  exp(typed)
+  assert.deepEqual(plain(last().sandbox), typed.sandbox)
+  // SDK が拒否しない物は Kuroco も拒否しない: $strip / $loose の未知の key、ZodCatch の field の不正値
+  const loose = {
+    sandbox: {
+      network: { covers: 'bogus', futureKey: 1, tlsTerminate: { futureKey: 1 } }, filesystem: { futureKey: [] }, credentials: { sigv4: { futureKey: 1 } },
+      limits: 'bogus', bwrapPath: 1, socatPath: 1, futureKey: 1,
+    },
+  }
+  exp(loose as unknown as Options)
+  assert.deepEqual(plain(last().sandbox), loose.sandbox)
+  assert.equal(got.length, 2)
+})
+
+test('framework: options の最上位は素の object だけ。継承した値は読まず、自身の列挙可能な key だけを検査して渡す', async () => {
+  class Opts { cwd = '/x' }
+  const bads: unknown[] = [Object.create({ maxTurns: 3 }), Object.create({ model: 'x' }), new Opts(), new Map(), new Date(), [], 'x', 1, null, () => ({})]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  const last = (): Options => { const o = got[got.length - 1]; assert.ok(o !== undefined); return o }
+  // prototype の無い object は素の object として受け入れる
+  exp(Object.assign(Object.create(null) as Record<string, unknown>, { cwd: '/x', maxTurns: 2 }) as Options)
+  assert.deepEqual({ ...last() }, { cwd: '/x', maxTurns: 2 })
+  // Object.prototype に不正な値が在っても、自身の key でなければ検査にも結果にも現れない
+  Object.defineProperty(Object.prototype, 'maxTurns', { value: -1, configurable: true, enumerable: false, writable: true })
+  try {
+    exp({ cwd: '/y' })
+    assert.deepEqual(Object.keys(last()), ['cwd'])
+    assert.equal(Object.prototype.hasOwnProperty.call(last(), 'maxTurns'), false)
+    // plugin が受け取った値から読んでも、Object.prototype 上の値は現れない
+    assert.equal(last().maxTurns, undefined)
+    assert.equal('maxTurns' in last(), false)
+    // 入れ子の素の object も prototype 無しで渡る（sandbox・mcpServers・env・outputFormat.schema から Object.prototype 上の値は読めない）
+    exp({ sandbox: { network: {} }, mcpServers: { a: { command: 'x' } }, env: { A: '1' }, outputFormat: { type: 'json_schema', schema: {} } })
+    const o = last() as unknown as Record<string, unknown>
+    const at = (v: unknown, k: string): unknown => (v as Record<string, unknown>)[k]
+    for (const n of [o.sandbox, at(o.sandbox, 'network'), o.mcpServers, at(o.mcpServers, 'a'), o.env, at(o.outputFormat, 'schema')]) {
+      assert.ok(typeof n === 'object' && n !== null)
+      assert.equal(Object.getPrototypeOf(n), null)
+      assert.equal(at(n, 'maxTurns'), undefined)
+    }
+  } finally {
+    delete (Object.prototype as { maxTurns?: unknown }).maxTurns
+  }
+  assert.equal(got.length, 3)
+})
+
+test('asset manifest: models の contextWindow は省略可で、正の安全な整数だけを受け入れる', () => {
+  const make = (model: Record<string, unknown>): unknown => ({ version: '1.0.0', agents: { 'agent-a': { entry: './agent-a.mjs', models: [model], defaultModel: 'Model A' } } })
+  const withCw = validateAssetManifest(make({ key: 'Model A', value: 'model-a', contextWindow: 200000 }))
+  assert.ok(withCw.ok)
+  assert.equal(withCw.value.agents['agent-a']?.models[0]?.contextWindow, 200000)
+  const without = validateAssetManifest(make({ key: 'Model A', value: 'model-a' }))
+  assert.ok(without.ok)
+  assert.equal('contextWindow' in (without.value.agents['agent-a']?.models[0] ?? {}), false)
+  for (const cw of [0, -1, 1.5, '200000', null, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal(validateAssetManifest(make({ key: 'Model A', value: 'model-a', contextWindow: cw })).ok, false, `contextWindow ${String(cw)}`)
+  }
 })
 
 const failed = await runAll()

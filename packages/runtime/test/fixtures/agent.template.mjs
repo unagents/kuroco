@@ -19,9 +19,21 @@ const make = (model) => defineModel((options) => {
           let frozen = 0
           try { options.env.POLLUTED = '1' } catch { frozen += 1 }
           try { options.mcpServers.s.args.push('polluted') } catch { frozen += 1 }
-          const text = JSON.stringify({ frozen, env: options.env, mcpServers: options.mcpServers, allowedTools: options.allowedTools })
+          const text = JSON.stringify({ frozen, env: options.env, mcpServers: options.mcpServers, allowedTools: options.allowedTools, maxTurns: options.maxTurns })
           await out.assistant_block({ messageId: 'm' + turn, index: 0, block: 'text', text })
           await out.result({ type: 'success', finalText: input.text })
+          continue
+        }
+        if (input.text === 'kinds') {
+          // 9 種の message を 1 回ずつ出す（status は上で出した。result は最後）。maxTurns は finalText で返す
+          await out.user_message({ text: 'hi', from: { kind: 'web', id: 'c1' }, queued: false })
+          await out.assistant_block({ messageId: 'm' + turn, index: 0, block: 'thinking', text: 'hmm', thinkingTokens: 3 })
+          await out.tool_call({ toolUseId: 'k-' + turn, name: 'Bash', input: { command: 'ls' } })
+          await out.tool_result({ toolUseId: 'k-' + turn, content: null, isError: false, backgrounded: true })
+          await out.task({ taskId: 'task-' + turn, phase: 'started', summary: 's' })
+          await out.context({ totalTokens: 10, percentage: 1.5, windowTokens: 200000 })
+          await out.notice({ level: 'info', code: 'c', text: 't' })
+          await out.result({ type: 'success', finalText: String(options.maxTurns), usage: { contextTokens: null, contextWindow: 200000 } })
           continue
         }
         if (input.text === 'ask') {

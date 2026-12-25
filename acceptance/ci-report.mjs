@@ -60,6 +60,18 @@ for (const label of ['node', 'bun-standalone']) {
 const bunRun = runs.find((x) => x.label === 'bun-standalone')
 if (bunRun) check('[bun-standalone] 実行ファイルが repo の外', outside(bunRun.host?.execPath), bunRun.host?.execPath)
 
+// 新しい公開 I/F（kuroco）の独立受入（host-public.mjs）。検査は 10 件
+const EXPECTED_MIN_PUBLIC_CHECKS = 10
+for (const label of ['public-node', 'public-bun-standalone']) {
+  const run = runs.find((x) => x.label === label)
+  if (!run) { check(`[${label}] 実行結果がある`, false); continue }
+  check(`[${label}] exit 0`, run.exit === 0, `exit ${run.exit}`)
+  check(`[${label}] 検査件数が ${EXPECTED_MIN_PUBLIC_CHECKS} 件以上`, Number.isInteger(run.total) && run.total >= EXPECTED_MIN_PUBLIC_CHECKS, `total ${run.total}`)
+  check(`[${label}] 検査が全件合格`, run.total > 0 && run.passed === run.total, `${run.passed}/${run.total}`)
+  check(`[${label}] cwd が repo の外`, outside(run.host?.cwd), run.host?.cwd)
+  check(`[${label}] ストアが repo の外`, outside(run.host?.storeDir), run.host?.storeDir)
+}
+
 const ok = checks.every((c) => c.ok)
 
 say('## 受入（linux-acceptance）')

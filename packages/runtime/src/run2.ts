@@ -3,7 +3,7 @@ import {
   type AnswerResult, type ApprovalDecision, type ApprovalRequestV2, type ApprovalResolution, type ContractViolationCodeV2, type Failure,
   type HostRunHandleV2, type Interaction, type ModeCapabilityV2, type PluginRunHandleV2, type Question, type QuestionRejectCode,
   type RunEventV2, type TerminalEvent, type TerminalStatus,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 import { isObj } from './config.js'
 import { errText } from './fetch.js'
 

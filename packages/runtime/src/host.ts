@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import type { Target } from '@kuroco/contract'
+import type { Target } from '@kuroco/contract/dist/src/internal.js'
 
 interface Report { header?: { glibcVersionRuntime?: unknown }; sharedObjects?: unknown }
 

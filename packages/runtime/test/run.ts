@@ -8,8 +8,8 @@ import {
   KurocoError, checkEventSequence,
   type HostDeps, type LogEntry, type OutputEvent, type PrepareRequest, type RunEvent, type RunHandle, type SettingValue,
   type StartRequest, type Target, type TerminalEvent,
-} from '@kuroco/contract'
-import { createKuroco, detectHostTarget, type StoreLimits } from '../src/index.js'
+} from '@kuroco/contract/dist/src/internal.js'
+import { createKuroco, detectHostTarget, type StoreLimits } from '../src/legacy.js'
 import { assert, runAll, test } from './harness.js'
 import { publishPack } from '../src/publish.js'
 import { makeTar, packEntries, startServer, type TarEntry } from './util.js'

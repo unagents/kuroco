@@ -1,26 +1,25 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync, lstatSync, realpathSync, openSync, writeSync, closeSync, fstatSync } from 'node:fs'
-import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   ASSET_MANIFEST_FILE, IssueCollector, KurocoError, PLUGIN_ID_PATTERN, SHA256_PATTERN, VERSION_PATTERN,
   checkAssetModels, checkOptions, isModelExport, isObject, isReservedName, validateAssetManifest,
   type Model, type Options,
-} from '@kuroco/contract'
+} from '@kuroco/contract/dist/src/internal.js'
 import { isObj, type ResolveSourceAccess } from './config.js'
 import { checkHttpsUrl, errText, fetchAllowed } from './fetch.js'
 import { publishPack } from './publish.js'
 import { gunzipLimited, parseTar } from './tar.js'
 
 export type ModelKey = string
-export type ModelInfo = { key: string; value: string }
+export type ModelInfo = { key: string; value: string; contextWindow?: number }
 export type AgentInfo = { models: readonly ModelInfo[]; defaultModel: ModelKey }
 /** key ごとの、options を束縛済みのモデル生成関数。 */
 export type AgentExports = Record<ModelKey, () => Model>
 
-/** 管理用 manifest とエージェントの配置先。どちらも絶対パス。省くと SDK の設定値。 */
-export interface PlacementOptions { manifestPath?: string; agentsDir?: string }
+/** 配置先の基点（親 dir の絶対パス）。Kuroco は <baseDir>/.kuroco の下の agents.json と agents/ を管理する。省くと configure の値、それも無ければ起動時の作業 dir。 */
+export interface PlacementOptions { baseDir?: string }
 
 export interface LoadAgentOptions extends PlacementOptions {
   /** 配布アーカイブの SHA-256（小文字 16 進 64 桁）。アーカイブ URL を直接渡す時は必須。 */
@@ -31,8 +30,9 @@ export interface LoadAgentOptions extends PlacementOptions {
 
 export interface SdkLimits { maxReleaseBytes: number; maxArchiveBytes: number; maxExtractedBytes: number; maxEntries: number }
 
-export interface SdkConfig extends PlacementOptions {
-  /** 取得の可否と、その URL にだけ付ける認証ヘッダー・CA。既定は全て拒否。 */
+/** 試験専用の差し替え。index.ts からは export しない（公開 I/F ではない）。 */
+export interface TestOverrides {
+  /** 取得の可否と、その URL にだけ付ける認証ヘッダー・CA。省くと既定の取得許可（anonymousAccess）。 */
   resolveSourceAccess?: ResolveSourceAccess
   /** repo URL から、現在のリリースを返す API の URL を作る。既定は GitHub の releases/latest。 */
   resolveReleaseUrl?: (repoUrl: string) => string
@@ -46,12 +46,12 @@ export interface KurocoSDK {
   createAgent(name: string, options: Options): Promise<AgentExports>
   loadAgent(url: string, options?: LoadAgentOptions): Promise<void>
   removeAgent(name: string, placement?: PlacementOptions): Promise<void>
-  /** 初期設定の上書き。渡した項目だけを替える。 */
-  configure(config: SdkConfig): void
+  /** 配置先の基点（親 dir の絶対パス）を替える。配置先は <baseDir>/.kuroco。 */
+  configure(baseDir: string): void
 }
 
 interface RegisteredAgent { source: string; version: string; sha256: string; entry: string; models: ModelInfo[]; defaultModel: string }
-interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess: ResolveSourceAccess; resolveReleaseUrl: (repoUrl: string) => string; limits: SdkLimits }
+interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess: ResolveSourceAccess | undefined; resolveReleaseUrl: (repoUrl: string) => string; limits: SdkLimits }
 
 const LIMIT_KEYS = ['maxReleaseBytes', 'maxArchiveBytes', 'maxExtractedBytes', 'maxEntries'] as const
 const NL = String.fromCharCode(10)
@@ -68,7 +68,7 @@ export function githubLatestReleaseUrl(repoUrl: string): string {
   const seg = u.pathname.split('/').filter((s) => s !== '')
   const repo = seg[1]?.endsWith('.git') ? seg[1].slice(0, -4) : seg[1]
   if (u.hostname !== 'github.com' || seg.length !== 2 || seg[0] === undefined || repo === undefined || repo === '') {
-    throw bad('unsupported_source', 'url must be https://github.com/<owner>/<repo> or an archive URL (.tar.gz/.tgz); other hosts need resolveReleaseUrl')
+    throw bad('unsupported_source', 'url must be https://github.com/<owner>/<repo> or an archive URL (.tar.gz/.tgz); a repo URL on another host is not supported')
   }
   return `https://api.github.com/repos/${seg[0]}/${repo}/releases/latest`
 }
@@ -82,6 +82,41 @@ function keysOf(v: unknown, what: string, known: readonly string[]): Record<stri
 function absPath(v: unknown, what: string): string {
   if (typeof v !== 'string' || !isAbsolute(v)) throw bad('invalid_config', `${what} must be an absolute path`)
   return v
+}
+
+/** 配置先の導出。既定・configure・loadAgent・removeAgent のすべてがこれを通る。 */
+function placeOf(baseDir: unknown): { manifestPath: string; agentsDir: string } {
+  const root = join(absPath(baseDir, 'baseDir'), '.kuroco')
+  return { manifestPath: join(root, 'agents.json'), agentsDir: join(root, 'agents') }
+}
+
+const GITHUB_ASSET_HOSTS: readonly string[] = ['objects.githubusercontent.com', 'release-assets.githubusercontent.com']
+
+/** GitHub の repo URL から、その repo のリリース asset の URL の接頭辞（小文字）を作る。GitHub の repo でなければ undefined。 */
+function githubDownloadPrefix(source: URL): string | undefined {
+  const seg = source.pathname.split('/').filter((s) => s !== '')
+  const owner = seg[0]
+  const name = seg[1]
+  if (source.hostname !== 'github.com' || owner === undefined || name === undefined) return undefined
+  return ('https://github.com/' + owner + '/' + (name.endsWith('.git') ? name.slice(0, -4) : name) + '/releases/download/').toLowerCase()
+}
+
+/**
+ * 既定の取得許可。匿名（認証ヘッダー・CA を付けない）で、loadAgent に渡された URL から決まる範囲だけを許す:
+ * 渡された URL そのもの、allow で足した URL（リリース API と、検査済みの asset）、渡された URL が github.com の時の GitHub の asset 配信 host。
+ * それ以外（別の URL への redirect を含む）は拒否する。index.ts からは export しない。
+ */
+export function anonymousAccess(source: URL): { resolve: ResolveSourceAccess; allow: (url: string) => void } {
+  const exact = new Set<string>([source.href])
+  const github = source.hostname === 'github.com'
+  return {
+    allow: (url) => { exact.add(checkHttpsUrl(url).href) },
+    resolve: (raw) => {
+      const u = new URL(raw)
+      const ok = exact.has(u.href) || (github && u.protocol === 'https:' && GITHUB_ASSET_HOSTS.includes(u.hostname))
+      return ok ? { allowed: true } : { allowed: false }
+    },
+  }
 }
 
 function parseRegistry(raw: string): Map<string, RegisteredAgent> {
@@ -207,24 +242,23 @@ function checkTrustedEntry(agentsDir: string, name: string, a: RegisteredAgent):
   if (!ok) throw untrusted('entry or a directory above it is a link, or entry is not a regular file')
 }
 
-function createSdk(): KurocoSDK {
+function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides | null) => void } {
   let cfg: Config = {
-    manifestPath: join(homedir(), '.kuroco', 'agents.json'),
-    agentsDir: join(homedir(), '.kuroco', 'agents'),
-    resolveSourceAccess: () => ({ allowed: false }),
+    // 既定の配置先は、起動時（この module の読み込み時）の作業 dir の下の .kuroco
+    ...placeOf(process.cwd()),
+    // undefined = 既定の取得許可（anonymousAccess）。替えられるのは、この instance を作った側が受け取る setTestOverrides だけ（公開 singleton では捨てる）
+    resolveSourceAccess: undefined,
     resolveReleaseUrl: githubLatestReleaseUrl,
     limits: { maxReleaseBytes: 1 << 20, maxArchiveBytes: 256 * (1 << 20), maxExtractedBytes: 1024 * (1 << 20), maxEntries: 20000 },
   }
+  const initial = cfg
 
   function placement(c: Config, o: Record<string, unknown>): { manifestPath: string; agentsDir: string } {
-    return {
-      manifestPath: o['manifestPath'] === undefined ? c.manifestPath : absPath(o['manifestPath'], 'manifestPath'),
-      agentsDir: o['agentsDir'] === undefined ? c.agentsDir : absPath(o['agentsDir'], 'agentsDir'),
-    }
+    return o['baseDir'] === undefined ? { manifestPath: c.manifestPath, agentsDir: c.agentsDir } : placeOf(o['baseDir'])
   }
 
   /** 取得元と digest の対応を決める。アーカイブ URL は digest の明示が要る。repo URL は現在のリリースから対象アセットを 1 つに決める。 */
-  async function resolveArchive(c: Config, source: URL, o: Record<string, unknown>): Promise<{ url: string; sha256: string }> {
+  async function resolveArchive(c: Config, source: URL, o: Record<string, unknown>, resolve: ResolveSourceAccess, anon: { allow: (url: string) => void } | undefined): Promise<{ url: string; sha256: string }> {
     const want = o['sha256']
     if (want !== undefined && (typeof want !== 'string' || !SHA256_PATTERN.test(want))) throw bad('invalid_request', 'sha256 must be 64 lowercase hex')
     const assetName = o['asset']
@@ -236,7 +270,8 @@ function createSdk(): KurocoSDK {
     }
     const releaseUrl = c.resolveReleaseUrl(source.href)
     if (typeof releaseUrl !== 'string') throw bad('invalid_config', 'resolveReleaseUrl must return a string')
-    const body = await fetchAllowed(releaseUrl, c.resolveSourceAccess, c.limits.maxReleaseBytes,
+    anon?.allow(releaseUrl)
+    const body = await fetchAllowed(releaseUrl, resolve, c.limits.maxReleaseBytes,
       () => new KurocoError('fetch', 'release_too_large', 'release description exceeds size limit'))
     const archives = parseRelease(body).filter((a) => isArchiveName(a.name))
     const token = `${process.platform}-${process.arch}`
@@ -246,6 +281,12 @@ function createSdk(): KurocoSDK {
     }
     const one = picked[0]
     if (picked.length > 1 || one === undefined) throw bad('asset_ambiguous', `release has ${picked.length} archives for ${token}; name one with the asset option`)
+    if (anon !== undefined) {
+      // 既定の取得許可では、リリースが返した asset の URL を、その repo の release download に限って許す
+      const prefix = githubDownloadPrefix(source)
+      if (prefix === undefined || !one.url.toLowerCase().startsWith(prefix)) throw new KurocoError('contract', 'invalid_release', 'asset URL is not a release download of the repository')
+      anon.allow(one.url)
+    }
     const listed = one.digest !== undefined && one.digest.startsWith('sha256:') ? one.digest.slice(7) : undefined
     if (listed !== undefined && !SHA256_PATTERN.test(listed)) throw new KurocoError('contract', 'invalid_release', 'asset digest is not a SHA-256')
     if (want !== undefined && listed !== undefined && want !== listed) throw new KurocoError('integrity', 'digest_mismatch', 'sha256 differs from the digest of the release asset')
@@ -299,14 +340,17 @@ function createSdk(): KurocoSDK {
     /** 取得 → 実バイトの検証 → 展開物の検査 → 配置 → 管理用 manifest への merge。plugin のコードは import しない。 */
     async loadAgent(url: string, options?: LoadAgentOptions): Promise<void> {
       const c = cfg
-      const o = keysOf(options, 'loadAgent option', ['manifestPath', 'agentsDir', 'sha256', 'asset'])
+      const o = keysOf(options, 'loadAgent option', ['baseDir', 'sha256', 'asset'])
       const place = placement(c, o)
       if (typeof url !== 'string') throw bad('invalid_request', 'url must be a string')
       const src = checkHttpsUrl(url)
       if (src.hash !== '' || src.search !== '') throw bad('invalid_request', 'query and fragment in url are not allowed')
       const source = src.href
-      const archive = await resolveArchive(c, src, o)
-      const buf = await fetchAllowed(archive.url, c.resolveSourceAccess, c.limits.maxArchiveBytes,
+      // 取得の可否: 既定は anonymousAccess（この呼び出しの URL から決まる範囲・匿名）。試験専用の差し替えがあればそれを使う
+      const anon = anonymousAccess(src)
+      const resolve: ResolveSourceAccess = c.resolveSourceAccess ?? anon.resolve
+      const archive = await resolveArchive(c, src, o, resolve, c.resolveSourceAccess === undefined ? anon : undefined)
+      const buf = await fetchAllowed(archive.url, resolve, c.limits.maxArchiveBytes,
         () => new KurocoError('fetch', 'archive_too_large', 'archive exceeds size limit'))
       if (createHash('sha256').update(buf).digest('hex') !== archive.sha256) throw new KurocoError('integrity', 'sha256_mismatch', 'archive SHA-256 mismatch')
       const tar = await gunzipLimited(buf, c.limits.maxExtractedBytes + c.limits.maxEntries * 1024 + 20480)
@@ -348,7 +392,7 @@ function createSdk(): KurocoSDK {
 
     /** 台帳から定義を消す。配置済みの file は消さない（同じアセットの他のエージェントと、実行中のセッションが使う）。 */
     async removeAgent(name: string, options?: PlacementOptions): Promise<void> {
-      const place = placement(cfg, keysOf(options, 'removeAgent option', ['manifestPath', 'agentsDir']))
+      const place = placement(cfg, keysOf(options, 'removeAgent option', ['baseDir']))
       if (typeof name !== 'string') throw bad('invalid_request', 'agent name must be a string')
       await withLock(place.manifestPath, () => {
         const reg = readRegistry(place.manifestPath)
@@ -357,28 +401,55 @@ function createSdk(): KurocoSDK {
       })
     },
 
-    configure(config: SdkConfig): void {
-      const o = keysOf(config, 'config', ['manifestPath', 'agentsDir', 'resolveSourceAccess', 'resolveReleaseUrl', 'limits'])
-      const next: Config = { ...cfg, ...placement(cfg, o), limits: { ...cfg.limits } }
-      for (const k of ['resolveSourceAccess', 'resolveReleaseUrl'] as const) {
-        const f = o[k]
-        if (f === undefined) continue
-        if (typeof f !== 'function') throw bad('invalid_config', `${k} must be a function`)
-        if (k === 'resolveSourceAccess') next.resolveSourceAccess = f as ResolveSourceAccess
-        else next.resolveReleaseUrl = f as (repoUrl: string) => string
-      }
-      const limits = keysOf(o['limits'], 'limits', LIMIT_KEYS)
-      for (const k of LIMIT_KEYS) {
-        const n = limits[k]
-        if (n === undefined) continue
-        if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) throw bad('invalid_config', `limits.${k} must be a finite positive integer`)
-        next.limits[k] = n
-      }
-      cfg = next
+    configure(baseDir: string): void {
+      cfg = { ...cfg, ...placeOf(baseDir) }
     },
   }
-  return Object.freeze(sdk)
+
+  /** 試験専用（自己署名の fixture 用）: 取得の可否・リリース URL の解決・容量制限を差し替える。null で既定へ戻す。index.ts からは export しない。 */
+  function setTestOverrides(config: TestOverrides | null): void {
+    if (config === null) { cfg = { ...cfg, resolveSourceAccess: initial.resolveSourceAccess, resolveReleaseUrl: initial.resolveReleaseUrl, limits: { ...initial.limits } }; return }
+    const o = keysOf(config, 'config', ['resolveSourceAccess', 'resolveReleaseUrl', 'limits'])
+    const next: Config = { ...cfg, limits: { ...cfg.limits } }
+    for (const k of ['resolveSourceAccess', 'resolveReleaseUrl'] as const) {
+      const f = o[k]
+      if (f === undefined) continue
+      if (typeof f !== 'function') throw bad('invalid_config', `${k} must be a function`)
+      if (k === 'resolveSourceAccess') next.resolveSourceAccess = f as ResolveSourceAccess
+      else next.resolveReleaseUrl = f as (repoUrl: string) => string
+    }
+    const limits = keysOf(o['limits'], 'limits', LIMIT_KEYS)
+    for (const k of LIMIT_KEYS) {
+      const n = limits[k]
+      if (n === undefined) continue
+      if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) throw bad('invalid_config', `limits.${k} must be a finite positive integer`)
+      next.limits[k] = n
+    }
+    cfg = next
+  }
+  return { sdk: Object.freeze(sdk), setTestOverrides }
 }
 
 /** 利用側の入口（singleton）。import しただけでは通信も plugin のコードの実行もしない。 */
-export const kuroco: KurocoSDK = createSdk()
+// 差し替え関数（setTestOverrides）は受け取らずに捨てる。公開 singleton の取得許可・リリース URL の解決・容量制限は、どの export からも替えられない
+const sdk: KurocoSDK = createSdk().sdk
+
+/**
+ * 試験専用（自己署名の fixture 用）: 公開 singleton とは別の SDK instance と、その instance だけに効く差し替えを作る。
+ * 公開 singleton（kuroco）の設定には触れない。index.ts からは export しない（公開 I/F ではない）。
+ */
+export function createIsolatedSdkForTest(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides | null) => void } { return createSdk() }
+
+/** 利用側の静的入口。インスタンス化はできない。import しただけでは通信も plugin のコードの実行もしない。 */
+export class kuroco {
+  private constructor() { throw new KurocoError('unsupported', 'not_constructible', 'kuroco is a static entry and cannot be instantiated') }
+  /** 読み取り専用の照会。管理用 manifest を毎回読む（import はしない）。 */
+  static get agents(): Readonly<Record<string, AgentInfo>> { return sdk.agents }
+  static listAgents(): string[] { return sdk.listAgents() }
+  static createAgent(name: string, options: Options): Promise<AgentExports> { return sdk.createAgent(name, options) }
+  static loadAgent(url: string, options?: LoadAgentOptions): Promise<void> { return sdk.loadAgent(url, options) }
+  static removeAgent(name: string, placement?: PlacementOptions): Promise<void> { return sdk.removeAgent(name, placement) }
+  static configure(baseDir: string): void { sdk.configure(baseDir) }
+}
+Object.freeze(kuroco.prototype)
+Object.freeze(kuroco)

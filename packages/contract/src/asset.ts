@@ -9,7 +9,12 @@ const RESERVED = ['then', '__proto__', 'constructor', 'prototype']
 export const isReservedName = (s: string): boolean => RESERVED.includes(s)
 
 /** key は表示名を兼ねる参照キーで一意。value は実モデル名で重複してよい。 */
-export interface AssetModel { key: string; value: string }
+export interface AssetModel {
+  key: string
+  value: string
+  /** 任意。その plugin 経由で選んだモデルが 1 回の推論で扱えるコンテキスト全体の上限（token）。正の安全な整数。未確認なら省く。 */
+  contextWindow?: number
+}
 export interface AssetAgent {
   /** アセット内の相対パス（先頭の `./` は除いた形）。 */
   entry: string
@@ -40,7 +45,7 @@ export function checkAssetModels(c: IssueCollector, path: string, o: JsonObject)
   for (const [i, m] of (raw ?? []).entries()) {
     const p = join(join(path, 'models'), i)
     if (!isObject(m)) { c.add(p, 'type', 'model must be an object'); continue }
-    rejectUnknownKeys(c, p, m, ['key', 'value'])
+    rejectUnknownKeys(c, p, m, ['key', 'value', 'contextWindow'])
     const key = reqString(c, p, m, 'key')
     const value = reqString(c, p, m, 'value')
     if (key === undefined || value === undefined) continue
@@ -48,7 +53,16 @@ export function checkAssetModels(c: IssueCollector, path: string, o: JsonObject)
     if (problem !== undefined) { c.add(join(p, 'key'), 'invalid_key', problem); continue }
     if (seen.has(key)) { c.add(join(p, 'key'), 'duplicate', `duplicate model key: ${key}`); continue }
     seen.add(key)
-    models.push({ key, value })
+    const cw = m['contextWindow']
+    let contextWindow: number | undefined
+    if (cw !== undefined) {
+      if (typeof cw !== 'number' || !Number.isSafeInteger(cw) || cw <= 0) {
+        c.add(join(p, 'contextWindow'), 'invalid_context_window', 'contextWindow must be a positive safe integer')
+        continue
+      }
+      contextWindow = cw
+    }
+    models.push(contextWindow === undefined ? { key, value } : { key, value, contextWindow })
   }
   const defaultModel = reqString(c, path, o, 'defaultModel')
   if (defaultModel !== undefined && !seen.has(defaultModel)) c.add(join(path, 'defaultModel'), 'unknown_model', 'defaultModel must be one of the model keys')
