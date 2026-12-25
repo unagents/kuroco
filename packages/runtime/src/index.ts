@@ -2,5 +2,5 @@
 // 旧 API（createKuroco ほか）は legacy.ts に保全してあり、この入口からは公開しない。
 export { kuroco } from './sdk.js'
 export type { AgentExports, AgentInfo, KurocoSDK, LoadAgentOptions, ModelKey, PlacementOptions, SdkConfig, SdkLimits } from './sdk.js'
-export type { ModelInfo as AgentModelInfo } from './sdk.js'
+export type { ModelInfo } from './sdk.js'
 export type { ResolveSourceAccess, SourceAccess } from './config.js'

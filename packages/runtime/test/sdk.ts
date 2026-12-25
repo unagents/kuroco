@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { MESSAGE_KINDS, validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
-import { kuroco, type PlacementOptions } from '../src/index.js'
+import { kuroco, type ModelInfo, type PlacementOptions } from '../src/index.js'
 import { githubLatestReleaseUrl } from '../src/sdk.js'
 import * as runtimeEntry from '../src/index.js'
 import { runAll, test } from './harness.js'
@@ -680,7 +680,9 @@ test('sdk: contextWindow は配布 manifest から agents の ModelInfo へ届�
   const models = [{ key: 'Model A', value: 'model_a', contextWindow: 200000 }, { key: 'Model A (alias)', value: 'model_a' }]
   const a = asset('t25', '1.0.0', [A], { manifest: (m) => { (m.agents['agent-a'] as { models: unknown }).models = models } })
   await kuroco.loadAgent(a.url, { sha256: a.sha256 })
-  assert.deepEqual(kuroco.agents['agent-a']?.models, models)
+  // 公開入口の型名は合意文書どおり ModelInfo
+  const listed: readonly ModelInfo[] | undefined = kuroco.agents['agent-a']?.models
+  assert.deepEqual(listed, models)
   const bads: unknown[] = [0, -1, 1.5, '200000', Number.MAX_SAFE_INTEGER + 1, null]
   for (const [i, bad] of bads.entries()) {
     fresh()
