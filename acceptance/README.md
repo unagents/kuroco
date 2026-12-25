@@ -6,7 +6,7 @@
 2. repo の外（OS の一時ディレクトリ）にホストを置き、候補アーカイブだけを offline で入れる。repo のソースは参照しない
 3. 127.0.0.1 の試験用 HTTPS から合成パックを取得する。ストアも repo の外に置く
 4. 同じ `acceptance/host.mjs` を、Node と、`bun build --compile` で作った Bun 単体実行ファイルの両方で実行する。単体実行ファイルは `node_modules` の無い場所で動かす
-5. 新しい公開 I/F（`kuroco`）の独立受入として、`acceptance/host-public.mjs` を同じ 2 通り（結果の label は `public-node`・`public-bun-standalone`）で実行する。こちらは正規入口（`@kuroco/runtime`・`@kuroco/contract`）だけを import する。4 の `host.mjs` は旧 API（`createKuroco`）の互換の証拠で、`@kuroco/runtime/dist/src/legacy.js` を直接 import する（この path は利用側・plugin 作者の入口ではない）
+5. 新しい公開 I/F（`kuroco`）の独立受入として、`acceptance/host-public.mjs` を同じ 2 通り（結果の label は `public-node`・`public-bun-standalone`）で実行する。こちらは正規入口（`@kuroco/runtime`・`@kuroco/contract`）だけを import する。4 の `host.mjs` は旧 API（`createKuroco`）の互換の証拠で、install 先の `./node_modules/@kuroco/runtime/dist/src/legacy.js` を file path で直接 import する（`@kuroco/runtime` の `exports` は root だけなので、package subpath では import できない。この path は利用側・plugin 作者の入口ではない）
 6. 結果を `artifacts/acceptance-result.json` に書く（`artifacts/` は git 管理外）
 
 実秘密・実 API・実アカウントは使わない。
