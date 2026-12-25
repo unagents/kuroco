@@ -563,6 +563,59 @@ test('framework: Options の permissionMode・mcpServers・sandbox・outputForma
   assert.equal(got.length, 7)
 })
 
+test('framework: sandbox の入れ子（network・filesystem・credentials）は SDK に実在する field の型だけを検査し、未知の key と ZodCatch の field は拒否しない', async () => {
+  // 型でも拒否される 3 件（実行時にも拒否される）
+  // @ts-expect-error network.allowLocalPorts は number の配列
+  const t1: Options = { sandbox: { network: { allowLocalPorts: ['80'] } } }
+  // @ts-expect-error filesystem.deny の access は write だけ
+  const t2: Options = { sandbox: { filesystem: { deny: [{ path: '/x', access: 'read' }] } } }
+  // @ts-expect-error credentials.preset は none か standard
+  const t3: Options = { sandbox: { credentials: { preset: 'all' } } }
+  const bads: unknown[] = [
+    t1, t2, t3,
+    { sandbox: { network: { allowedDomains: 'example.com' } } }, { sandbox: { network: { allowLocalBinding: 1 } } },
+    { sandbox: { network: { httpProxyPort: '8080' } } }, { sandbox: { network: { allow: 'example.com' } } },
+    { sandbox: { network: { tlsTerminate: { excludeDomains: [1] } } } }, { sandbox: { network: { tlsTerminate: 'on' } } },
+    { sandbox: { filesystem: { allowWrite: '/x' } } }, { sandbox: { filesystem: { disabled: 'no' } } },
+    { sandbox: { filesystem: { allow: [1] } } }, { sandbox: { filesystem: { allow: [{}] } } },
+    { sandbox: { filesystem: { allow: [{ path: '/x', extra: 1 }] } } }, { sandbox: { filesystem: { ask: [{ path: '/x', yesLasts: 'request' }] } } },
+    { sandbox: { credentials: { files: {} } } }, { sandbox: { credentials: { allowPlaintextInject: 'yes' } } },
+    { sandbox: { credentials: { awsPairs: [{ accessKeyIdVar: 'A' }] } } }, { sandbox: { credentials: { sigv4: { streaming: 'allow' } } } },
+    { sandbox: { ignoreViolations: { git: '/x' } } }, { sandbox: { enableWeakerNestedSandbox: 1 } }, { sandbox: { allowNestedUserNamespaces: 'x' } },
+  ]
+  for (const b of bads) await rejects(() => echo(b as Options), 'invalid_options')
+  const got: Options[] = []
+  const exp = defineModel((o) => { got.push(o); return { query: async () => { /* 何も流さない */ }, abort: async () => { /* 同上 */ } } })
+  const last = (): Options => { const o = got[got.length - 1]; assert.ok(o !== undefined); return o }
+  // 型どおりの正例
+  const typed: Options = {
+    sandbox: {
+      network: {
+        covers: 'commands', allowedDomains: ['example.com'], allow: ['example.com', { domain: ['a.test'], access: 'read' }], deny: [{ domain: 'b.test', unless: ['c.test'] }],
+        allowLocalPorts: [8080], httpProxyPort: 3128, tlsTerminate: { excludeDomains: ['x.test'], onlyWhereNeeded: true },
+      },
+      filesystem: { allowWrite: ['/tmp'], allow: ['/a', { path: ['/b'] }], deny: [{ path: '/c', access: 'write' }], ask: [{ path: '/d', reason: 'r', yesLasts: 'session' }], disabled: false },
+      credentials: {
+        preset: 'standard', files: [{ path: '/k', mode: 'mask' }], envVars: [{ name: 'T', mode: 'deny' }],
+        awsPairs: [{ accessKeyIdVar: 'A', secretAccessKeyVar: 'S' }], sigv4: { streaming: 'deny' },
+      },
+      ignoreViolations: { git: ['/x'] }, enableWeakerNestedSandbox: false, allowNestedUserNamespaces: true, limits: 'network',
+    },
+  }
+  exp(typed)
+  assert.deepEqual(last().sandbox, typed.sandbox)
+  // SDK が拒否しない物は Kuroco も拒否しない: $strip / $loose の未知の key、ZodCatch の field の不正値
+  const loose = {
+    sandbox: {
+      network: { covers: 'bogus', futureKey: 1, tlsTerminate: { futureKey: 1 } }, filesystem: { futureKey: [] }, credentials: { sigv4: { futureKey: 1 } },
+      limits: 'bogus', bwrapPath: 1, socatPath: 1, futureKey: 1,
+    },
+  }
+  exp(loose as unknown as Options)
+  assert.deepEqual(last().sandbox, loose.sandbox)
+  assert.equal(got.length, 2)
+})
+
 test('framework: options の最上位は素の object だけ。継承した値は読まず、自身の列挙可能な key だけを検査して渡す', async () => {
   class Opts { cwd = '/x' }
   const bads: unknown[] = [Object.create({ maxTurns: 3 }), Object.create({ model: 'x' }), new Opts(), new Map(), new Date(), [], 'x', 1, null, () => ({})]

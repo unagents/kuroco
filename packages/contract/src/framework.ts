@@ -51,21 +51,76 @@ export interface McpSdkServerConfig { type: 'sdk'; name: string; instance: objec
 /** Claude Agent SDK の McpServerConfig と同じ判別共用体（stdio / sse / http / sdk）。 */
 export type McpServerConfig = McpStdioServerConfig | McpSSEServerConfig | McpHttpServerConfig | McpSdkServerConfig
 
-/** Claude Agent SDK の SandboxSettings の最上位。SDK と同じく、ここに無い key と入れ子の中身は検査せず、実行先が解釈する。 */
+/** Claude Agent SDK 0.3.358 の SandboxSettings と同じ形。最上位は SDK と同じく未知の key を通す。入れ子は SDK に実在する field だけを型付けする。 */
 export interface SandboxSettings {
   enabled?: boolean
   failIfUnavailable?: boolean
   autoAllowBashIfSandboxed?: boolean
   allowUnsandboxedCommands?: boolean
+  network?: {
+    covers?: 'commands' | 'everything'
+    allowedDomains?: string[]
+    deniedDomains?: string[]
+    allow?: Array<string | { path?: string | string[]; when?: string; domain: string | string[]; access?: 'read' }>
+    ask?: Array<string | {
+      path?: string | string[]; when?: string; domain: string | string[]; access?: 'write'
+      unless?: Array<string | { path?: string | string[]; when?: string; domain?: string | string[]; mutations?: string[] }>
+      reason?: string; yesLasts?: 'request' | 'session'; yesCovers?: string | string[]
+    }>
+    deny?: Array<string | {
+      path?: string | string[]; when?: string; domain: string | string[]; access?: 'write'
+      unless?: Array<string | { path?: string | string[]; when?: string; domain?: string | string[]; mutations?: string[] }>
+      reason?: string; yesLasts?: 'request' | 'session'; yesCovers?: string | string[]
+    }>
+    trustGitOverSsh?: string[]
+    strictAllowlist?: boolean
+    allowManagedDomainsOnly?: boolean
+    allowUnixSockets?: string[]
+    allowAllUnixSockets?: boolean
+    allowLocalBinding?: boolean
+    allowLocalPorts?: number[]
+    allowMachLookup?: string[]
+    httpProxyPort?: number
+    socksProxyPort?: number
+    tlsTerminate?: { caCertPath?: string; caKeyPath?: string; excludeDomains?: string[]; onlyWhereNeeded?: boolean; extraCaCertPaths?: string[] }
+  }
+  filesystem?: {
+    allowWrite?: string[]
+    denyWrite?: string[]
+    denyRead?: string[]
+    allowRead?: string[]
+    allowManagedReadPathsOnly?: boolean
+    allow?: Array<string | { path: string | string[] }>
+    deny?: Array<string | { path: string | string[]; access?: 'write' }>
+    ask?: Array<string | { path: string | string[]; access?: 'write'; reason?: string; yesLasts?: 'session' }>
+    disabled?: boolean
+  }
+  credentials?: {
+    preset?: 'none' | 'standard'
+    files?: Array<{
+      path: string; mode: 'deny' | 'mask'; extract?: string; onExtractNoMatch?: 'deny' | 'error' | 'warn'; decode?: 'jwt'
+      maskClaims?: string[]; maskDuplicates?: boolean; injectHosts?: string[]
+    }>
+    envVars?: Array<{
+      name: string; mode: 'deny' | 'mask'; extract?: string; onExtractNoMatch?: 'deny' | 'error' | 'warn'; decode?: 'jwt'
+      maskClaims?: string[]; injectHosts?: string[]
+    }>
+    allowPlaintextInject?: boolean
+    awsPairs?: Array<{ accessKeyIdVar: string; secretAccessKeyVar: string; sessionTokenVar?: string }>
+    sigv4?: { streaming?: 'deny' | 'passthrough'; presigned?: 'deny' | 'passthrough'; sigv4a?: 'deny' | 'passthrough' }
+  }
+  ignoreViolations?: Record<string, string[]>
+  enableWeakerNestedSandbox?: boolean
+  allowNestedUserNamespaces?: boolean
   allowNewRepositories?: boolean
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
-  allowManagedExcludedCommandsOnly?: boolean
-  network?: Record<string, unknown>
-  filesystem?: Record<string, unknown>
-  credentials?: Record<string, unknown>
+  limits?: 'all' | 'network'
   excludedCommands?: string[]
+  allowManagedExcludedCommandsOnly?: boolean
   ripgrep?: { command: string; args?: string[] }
+  bwrapPath?: string
+  socatPath?: string
   [key: string]: unknown
 }
 
@@ -211,15 +266,71 @@ function mcpServerError(v: unknown): string | undefined {
 
 const SANDBOX_BOOLEANS = [
   'enabled', 'failIfUnavailable', 'autoAllowBashIfSandboxed', 'allowUnsandboxedCommands', 'allowNewRepositories',
-  'enableWeakerNetworkIsolation', 'allowAppleEvents', 'allowManagedExcludedCommandsOnly',
+  'enableWeakerNetworkIsolation', 'allowAppleEvents', 'allowManagedExcludedCommandsOnly', 'enableWeakerNestedSandbox', 'allowNestedUserNamespaces',
 ] as const
 
-/** sandbox が SandboxSettings の最上位の形でなければ、理由を返す。 */
+type Check = (x: unknown) => boolean
+type Spec = Readonly<Record<string, Check>>
+const isStr: Check = (v) => typeof v === 'string'
+const isArray: Check = (v) => Array.isArray(v)
+const isNumbers: Check = (v) => Array.isArray(v) && v.every((x: unknown) => isFiniteNumber(x))
+const isOneOrMany: Check = (v) => typeof v === 'string' || isStrings(v)
+const oneOf = (...xs: readonly unknown[]): Check => (v) => xs.includes(v)
+const arrayOf = (ok: Check): Check => (v) => Array.isArray(v) && v.every((x: unknown) => ok(x))
+/** spec に在る自身の key のうち、値が合わない最初の key を返す。spec に無い key は見ない（SDK の $strip と同じく拒否しない）。 */
+function badField(o: Record<string, unknown>, spec: Spec): string | undefined {
+  return Object.keys(spec).find((k) => {
+    const x = own(o, k)
+    const ok = spec[k]
+    return x !== undefined && ok !== undefined && !ok(x)
+  })
+}
+const objectOf = (spec: Spec, required: readonly string[] = []): Check => (v) => isPlain(v) && required.every((k) => own(v, k) !== undefined) && badField(v, spec) === undefined
+/** SDK で $strict の規則: 文字列か、spec の key だけを持つ object（path は必須）。 */
+const pathRule = (extra: Spec): Check => (v) => {
+  if (typeof v === 'string') return true
+  const spec: Spec = { path: isOneOrMany, ...extra }
+  return isPlain(v) && extraKey(v, Object.keys(spec)) === undefined && own(v, 'path') !== undefined && badField(v, spec) === undefined
+}
+
+// SDK 0.3.358 の PublishedSandboxSettingsSchema に実在する field だけ。
+// ZodCatch の field（covers・limits・bwrapPath・socatPath）は SDK が不正値を拒否しないので検査しない。
+// ZodPreprocess の要素（network の allow / ask / deny、credentials の files / envVars）は配列である事だけを見る。
+const SANDBOX_NETWORK: Spec = {
+  allowedDomains: isStrings, deniedDomains: isStrings, allow: isArray, ask: isArray, deny: isArray, trustGitOverSsh: isStrings,
+  strictAllowlist: isBool, allowManagedDomainsOnly: isBool, allowUnixSockets: isStrings, allowAllUnixSockets: isBool, allowLocalBinding: isBool,
+  allowLocalPorts: isNumbers, allowMachLookup: isStrings, httpProxyPort: isFiniteNumber, socksProxyPort: isFiniteNumber,
+  tlsTerminate: objectOf({ caCertPath: isStr, caKeyPath: isStr, excludeDomains: isStrings, onlyWhereNeeded: isBool, extraCaCertPaths: isStrings }),
+}
+const SANDBOX_FILESYSTEM: Spec = {
+  allowWrite: isStrings, denyWrite: isStrings, denyRead: isStrings, allowRead: isStrings, allowManagedReadPathsOnly: isBool,
+  allow: arrayOf(pathRule({})),
+  deny: arrayOf(pathRule({ access: oneOf('write') })),
+  ask: arrayOf(pathRule({ access: oneOf('write'), reason: isStr, yesLasts: oneOf('session') })),
+  disabled: isBool,
+}
+const SIGV4 = oneOf('deny', 'passthrough')
+const SANDBOX_CREDENTIALS: Spec = {
+  preset: oneOf('none', 'standard'), files: isArray, envVars: isArray, allowPlaintextInject: isBool,
+  awsPairs: arrayOf(objectOf({ accessKeyIdVar: isStr, secretAccessKeyVar: isStr, sessionTokenVar: isStr }, ['accessKeyIdVar', 'secretAccessKeyVar'])),
+  sigv4: objectOf({ streaming: SIGV4, presigned: SIGV4, sigv4a: SIGV4 }),
+}
+const SANDBOX_NESTED: ReadonlyArray<readonly [string, Spec]> = [['network', SANDBOX_NETWORK], ['filesystem', SANDBOX_FILESYSTEM], ['credentials', SANDBOX_CREDENTIALS]]
+
+/** sandbox が SandboxSettings の形でなければ、理由を返す。 */
 function sandboxError(v: unknown): string | undefined {
   if (!isPlain(v)) return 'must be an object'
   const o: Record<string, unknown> = v
   for (const k of SANDBOX_BOOLEANS) if (own(o, k) !== undefined && !isBool(own(o, k))) return k + ' must be a boolean'
-  for (const k of ['network', 'filesystem', 'credentials']) if (own(o, k) !== undefined && !isPlain(own(o, k))) return k + ' must be an object'
+  for (const [k, spec] of SANDBOX_NESTED) {
+    const n = own(o, k)
+    if (n === undefined) continue
+    if (!isPlain(n)) return k + ' must be an object'
+    const bad = badField(n, spec)
+    if (bad !== undefined) return k + '.' + bad + ' is invalid'
+  }
+  const iv = own(o, 'ignoreViolations')
+  if (iv !== undefined && !(isPlain(iv) && Object.keys(iv).every((k) => isStrings(own(iv, k))))) return 'ignoreViolations must be a record of string arrays'
   if (own(o, 'excludedCommands') !== undefined && !isStrings(own(o, 'excludedCommands'))) return 'excludedCommands must be an array of strings'
   const rg = own(o, 'ripgrep')
   if (rg !== undefined && !(isPlain(rg) && typeof own(rg, 'command') === 'string' && (own(rg, 'args') === undefined || isStrings(own(rg, 'args'))))) {
