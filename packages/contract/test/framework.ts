@@ -554,7 +554,9 @@ test('framework: Options の permissionMode・mcpServers・sandbox・outputForma
   exp(good)
   const seen = got[0]
   assert.ok(seen !== undefined)
-  assert.deepEqual(seen, good)
+  // 最上位は prototype の無い object で渡る（中身は同じ）
+  assert.equal(Object.getPrototypeOf(seen), null)
+  assert.deepEqual({ ...seen }, good)
   // class の instance（SDK の MCP server）は複製せず参照のまま渡る
   assert.equal((seen.mcpServers?.['e'] as { instance?: unknown }).instance, instance)
   for (const permissionMode of ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'dontAsk', 'auto'] as const) exp({ permissionMode })
@@ -577,6 +579,9 @@ test('framework: options の最上位は素の object だけ。継承した値�
     exp({ cwd: '/y' })
     assert.deepEqual(Object.keys(last()), ['cwd'])
     assert.equal(Object.prototype.hasOwnProperty.call(last(), 'maxTurns'), false)
+    // plugin が受け取った値から読んでも、Object.prototype 上の値は現れない
+    assert.equal(last().maxTurns, undefined)
+    assert.equal('maxTurns' in last(), false)
   } finally {
     delete (Object.prototype as { maxTurns?: unknown }).maxTurns
   }

@@ -280,7 +280,13 @@ export function checkOptions(options: unknown): Options {
     throw bad('maxTurns must be a positive safe integer')
   }
   if (raw.canUseTool !== undefined && typeof raw.canUseTool !== 'function') throw bad('canUseTool must be a function')
-  return isolate(raw, new Map()) as Options
+  // 返す値の最上位も prototype を持たせない（受け取った側が options.x と読んでも Object.prototype 上の値は現れない）
+  const seen = new Map<object, unknown>()
+  const out = Object.create(null) as Record<string, unknown>
+  for (const k of Object.keys(raw)) {
+    Object.defineProperty(out, k, { value: isolate(raw[k], seen), enumerable: true, writable: true, configurable: true })
+  }
+  return Object.freeze(out) as Options
 }
 
 const badRequest = (message: string): KurocoError => new KurocoError('unsupported', 'invalid_request', message)
