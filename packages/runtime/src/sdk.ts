@@ -68,7 +68,7 @@ export function githubLatestReleaseUrl(repoUrl: string): string {
   const seg = u.pathname.split('/').filter((s) => s !== '')
   const repo = seg[1]?.endsWith('.git') ? seg[1].slice(0, -4) : seg[1]
   if (u.hostname !== 'github.com' || seg.length !== 2 || seg[0] === undefined || repo === undefined || repo === '') {
-    throw bad('unsupported_source', 'url must be https://github.com/<owner>/<repo> or an archive URL (.tar.gz/.tgz); other hosts need resolveReleaseUrl')
+    throw bad('unsupported_source', 'url must be https://github.com/<owner>/<repo> or an archive URL (.tar.gz/.tgz); a repo URL on another host is not supported')
   }
   return `https://api.github.com/repos/${seg[0]}/${repo}/releases/latest`
 }
@@ -246,7 +246,7 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
   let cfg: Config = {
     // 既定の配置先は、起動時（この module の読み込み時）の作業 dir の下の .kuroco
     ...placeOf(process.cwd()),
-    // undefined = 既定の取得許可（anonymousAccess）。替えられるのは試験専用の setTestOverrides だけ
+    // undefined = 既定の取得許可（anonymousAccess）。替えられるのは、この instance を作った側が受け取る setTestOverrides だけ（公開 singleton では捨てる）
     resolveSourceAccess: undefined,
     resolveReleaseUrl: githubLatestReleaseUrl,
     limits: { maxReleaseBytes: 1 << 20, maxArchiveBytes: 256 * (1 << 20), maxExtractedBytes: 1024 * (1 << 20), maxEntries: 20000 },
@@ -431,10 +431,14 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
 }
 
 /** 利用側の入口（singleton）。import しただけでは通信も plugin のコードの実行もしない。 */
-const { sdk, setTestOverrides: overrideForTest } = createSdk()
+// 差し替え関数（setTestOverrides）は受け取らずに捨てる。公開 singleton の取得許可・リリース URL の解決・容量制限は、どの export からも替えられない
+const sdk: KurocoSDK = createSdk().sdk
 
-/** 試験専用。index.ts からは export しない（公開 I/F ではない）。 */
-export function setTestOverrides(config: TestOverrides | null): void { overrideForTest(config) }
+/**
+ * 試験専用（自己署名の fixture 用）: 公開 singleton とは別の SDK instance と、その instance だけに効く差し替えを作る。
+ * 公開 singleton（kuroco）の設定には触れない。index.ts からは export しない（公開 I/F ではない）。
+ */
+export function createIsolatedSdkForTest(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides | null) => void } { return createSdk() }
 
 /** 利用側の静的入口。インスタンス化はできない。import しただけでは通信も plugin のコードの実行もしない。 */
 export class kuroco {

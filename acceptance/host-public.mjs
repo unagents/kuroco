@@ -1,6 +1,6 @@
 // 新しい公開 I/F だけを使う受入用のホスト。Node でも Bun 単体実行ファイルでも同じこのファイルを使う。
 // 候補アーカイブから入れた package の正規入口（@kuroco/runtime・@kuroco/contract）だけを import し、dist の内部 file も repo のソースも参照しない。
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import * as runtimeEntry from '@kuroco/runtime'
 import * as contractEntry from '@kuroco/contract'
@@ -9,8 +9,6 @@ const { kuroco } = runtimeEntry
 const { MESSAGE_KINDS, validateMessage } = contractEntry
 const cfg = JSON.parse(process.env.KUROCO_ACCEPT ?? '{}')
 const pub = cfg.public
-const ca = readFileSync(cfg.caFile, 'utf8')
-const origin = new URL(pub.url).origin
 const store = cfg.storeDir
 const bun = globalThis.Bun
 
@@ -51,8 +49,8 @@ async function step(name, run) {
 const readAll = async (iterable) => { const out = []; for await (const m of iterable) out.push(m); return out }
 
 const NAME = pub.agent
-const manifestPath = join(store, 'agents.json')
-const agentsDir = join(store, 'agents')
+const manifestPath = join(store, '.kuroco', 'agents.json')
+const agentsDir = join(store, '.kuroco', 'agents')
 mkdirSync(store, { recursive: true })
 
 await step('public: @kuroco/runtime の実行時 export は kuroco だけで、旧 API（createKuroco）は正規入口に無い', () => {
@@ -71,18 +69,25 @@ await step('public: kuroco は static な入口で、インスタンス化でき
   return { ok: code === 'not_constructible' && Object.isFrozen(kuroco), detail: { code, frozen: Object.isFrozen(kuroco) } }
 })
 
-await step('public: 取得認可の既定は拒否。明示の拒否でも取得せず、台帳を作らない', async () => {
-  kuroco.configure({ manifestPath, agentsDir })
-  const before = kuroco.listAgents()
-  const byDefault = await errOf(() => kuroco.loadAgent(pub.url, { sha256: pub.sha256 }))
-  kuroco.configure({ resolveSourceAccess: () => ({ allowed: false }) })
-  const byDeny = await errOf(() => kuroco.loadAgent(pub.url, { sha256: pub.sha256 }))
-  const after = kuroco.listAgents()
-  return { ok: before.length === 0 && typed(byDefault) && typed(byDeny) && after.length === 0 && !existsSync(manifestPath), detail: { byDefault, byDeny, after, manifest: existsSync(manifestPath) } }
+await step('public: 旧形式の configure（object）は invalid_config で拒否し、何も作らない', async () => {
+  const oldPlace = await errOf(async () => { await kuroco.configure({ manifestPath, agentsDir }) })
+  const oldAccess = await errOf(async () => { await kuroco.configure({ resolveSourceAccess: () => ({ allowed: true }) }) })
+  return { ok: oldPlace === 'invalid_config' && oldAccess === 'invalid_config' && !existsSync(manifestPath), detail: { oldPlace, oldAccess } }
 })
 
-await step('public: 許可した URL でも、sha256 が無い・違う配布物は登録しない', async () => {
-  kuroco.configure({ resolveSourceAccess: (url) => (url.startsWith(`${origin}/`) ? { allowed: true, ca } : { allowed: false }) })
+await step('public: 既定の配置先は起動時の作業 dir の下の .kuroco', async () => {
+  const dir = join(process.cwd(), '.kuroco')
+  const clean = !existsSync(dir)
+  await kuroco.loadAgent(pub.url, { sha256: pub.sha256 })
+  const placed = existsSync(join(dir, 'agents.json')) && existsSync(join(dir, 'agents'))
+  const list = kuroco.listAgents()
+  await kuroco.removeAgent(NAME)
+  if (clean) rmSync(dir, { recursive: true, force: true })
+  return { ok: clean && placed && same(list, [NAME]), detail: { dir, clean, placed, list } }
+})
+
+await step('public: 指定した baseDir では、sha256 が無い・違う配布物は登録しない', async () => {
+  kuroco.configure(store)
   const noSha = await errOf(() => kuroco.loadAgent(pub.url))
   const wrongSha = await errOf(() => kuroco.loadAgent(pub.url, { sha256: '0'.repeat(64) }))
   const after = kuroco.listAgents()
@@ -96,6 +101,11 @@ await step('public: loadAgent で登録した agent が agents・listAgents に�
   const ok = same(kuroco.listAgents(), [NAME]) && info?.defaultModel === pub.defaultModel && models.length === pub.models.length
     && pub.models.every((want, i) => models[i]?.key === want.key && models[i]?.value === want.value && models[i]?.contextWindow === want.contextWindow && ('contextWindow' in models[i]) === ('contextWindow' in want))
   return { ok, detail: { list: kuroco.listAgents(), info } }
+})
+
+await step('public: 指定した baseDir の下の .kuroco に台帳と配置ができる', () => {
+  const detail = { manifest: existsSync(manifestPath), agents: existsSync(agentsDir) }
+  return { ok: detail.manifest && detail.agents, detail }
 })
 
 await step('public: 9 種の message は種別を保って利用側へ届き、maxTurns は plugin へ渡る', async () => {

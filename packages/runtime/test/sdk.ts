@@ -6,11 +6,15 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { MESSAGE_KINDS, validateMessage, type Message, type Options, type PromptInput } from '@kuroco/contract'
-import { kuroco, type ModelInfo, type PlacementOptions } from '../src/index.js'
-import { anonymousAccess, githubLatestReleaseUrl, setTestOverrides } from '../src/sdk.js'
+import { kuroco as publicKuroco, type ModelInfo, type PlacementOptions } from '../src/index.js'
+import { anonymousAccess, createIsolatedSdkForTest, githubLatestReleaseUrl } from '../src/sdk.js'
+import * as sdkModule from '../src/sdk.js'
 import * as runtimeEntry from '../src/index.js'
 import { runAll, test } from './harness.js'
 import { makeTar, startServer, type TarEntry } from './util.js'
+
+// 公開 singleton（publicKuroco）の取得許可はどの export からも替えられない。自己署名の fixture を使う試験は、同じ実装の別 instance で行う
+const { sdk: kuroco, setTestOverrides } = createIsolatedSdkForTest()
 
 const runtimeName = (globalThis as { Bun?: { version: string } }).Bun ? 'bun' : `node ${process.versions.node}`
 console.log(`runtime: ${runtimeName} (sdk)`)
@@ -565,12 +569,11 @@ test('sdk: 更新が失敗しても lock を残さず、次の更新が通る', 
 
 test('sdk: 別プロセスどうしの並行する登録・削除でも台帳を壊さず、登録を失わない', async () => {
   const p = fresh()
-  const RUNTIME_URL = new URL('../src/index.js', import.meta.url).href
   const script = join(tmp('kuroco-sdk-child-'), 'child.mjs')
   writeFileSync(script, [
-    `import { kuroco } from ${JSON.stringify(RUNTIME_URL)}`,
+    `import { createIsolatedSdkForTest } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
     `const j = JSON.parse(process.env.KUROCO_CHILD)`,
-    `import { setTestOverrides } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
+    'const { sdk: kuroco, setTestOverrides } = createIsolatedSdkForTest()',
     'kuroco.configure(j.baseDir)',
     'setTestOverrides({ resolveSourceAccess: () => ({ allowed: true, ca: j.ca }), resolveReleaseUrl: (r) => r + "/releases/latest" })',
     `await kuroco.loadAgent(j.url, { sha256: j.sha256 })`,
@@ -696,8 +699,8 @@ test('sdk: configure を呼ばない時の配置先は、起動時の作業 dir 
   const cwd = tmp('kuroco-sdk-cwd-')
   const script = join(tmp('kuroco-sdk-child-'), 'child.mjs')
   writeFileSync(script, [
-    `import { kuroco } from ${JSON.stringify(new URL('../src/index.js', import.meta.url).href)}`,
-    `import { setTestOverrides } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
+    `import { createIsolatedSdkForTest } from ${JSON.stringify(new URL('../src/sdk.js', import.meta.url).href)}`,
+    'const { sdk: kuroco, setTestOverrides } = createIsolatedSdkForTest()',
     `const j = JSON.parse(process.env.KUROCO_CHILD)`,
     'setTestOverrides({ resolveSourceAccess: () => ({ allowed: true, ca: j.ca }) })',
     `await kuroco.loadAgent(j.url, { sha256: j.sha256 })`,
@@ -721,9 +724,26 @@ test('sdk: 公開入口の実行時 export は kuroco だけ。旧 API は入口
   assert.deepEqual(Object.keys(runtimeEntry).sort(), ['kuroco'])
   // @ts-expect-error 旧 API（createKuroco）は公開入口の型にも無い
   assert.equal(runtimeEntry.createKuroco, undefined)
-  assert.throws(() => new (kuroco as unknown as new () => unknown)(), (e: unknown) => codeOf(e) === 'not_constructible')
-  assert.equal(Object.isFrozen(kuroco), true)
-  assert.equal(Object.isFrozen(kuroco.prototype), true)
+  assert.throws(() => new (publicKuroco as unknown as new () => unknown)(), (e: unknown) => codeOf(e) === 'not_constructible')
+  assert.equal(Object.isFrozen(publicKuroco), true)
+  assert.equal(Object.isFrozen(publicKuroco.prototype), true)
+})
+
+test('sdk: 公開 singleton の取得許可は sdk.js の export からも替えられず、試験用 instance の差し替えは公開 singleton に効かない', async () => {
+  fresh()
+  assert.equal('setTestOverrides' in sdkModule, false)
+  const a = asset('tiso', '1.0.0', [A])
+  // 試験用 instance は fixture の CA を許可しているので登録できる
+  await kuroco.loadAgent(a.url, { sha256: a.sha256 })
+  assert.deepEqual(kuroco.listAgents(), ['agent-a'])
+  // 公開 singleton は既定の匿名取得のまま: 自己署名の fixture は CA が無いので取得に失敗し、何も登録しない
+  const q = place()
+  publicKuroco.configure(q.baseDir)
+  let failed = false
+  try { await publicKuroco.loadAgent(a.url, { sha256: a.sha256 }) } catch { failed = true }
+  assert.equal(failed, true)
+  assert.equal(snap(q), '(none)')
+  assert.deepEqual(publicKuroco.listAgents(), [])
 })
 
 test('sdk: contextWindow は配布 manifest から agents の ModelInfo へ届く。省いた model には付かず、正の安全な整数でなければ invalid_manifest', async () => {

@@ -3,4 +3,3 @@
 export { kuroco } from './sdk.js'
 export type { AgentExports, AgentInfo, KurocoSDK, LoadAgentOptions, ModelKey, PlacementOptions } from './sdk.js'
 export type { ModelInfo } from './sdk.js'
-export type { ResolveSourceAccess, SourceAccess } from './config.js'

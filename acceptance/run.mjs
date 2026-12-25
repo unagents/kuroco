@@ -279,9 +279,9 @@ const pubTgz = gzipSync(makeTar(pubAsset.entries))
 server.routes.set(PUBLIC_PATH, { body: pubTgz })
 const publicCfg = { url: server.origin + PUBLIC_PATH, sha256: sha(pubTgz), agent: pubAsset.agent, models: pubAsset.models, defaultModel: pubAsset.defaultModel, contractExports: PUBLIC_CONTRACT_EXPORTS }
 
-async function runHost(label, cmd, args, cwd, storeDir) {
+async function runHost(label, cmd, args, cwd, storeDir, extraEnv = {}) {
   const from = server.hits.length
-  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, v2: v2Cfg, public: publicCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS, pendingWindowMs: HOST_PENDING_WINDOW_MS }) } })
+  const r = await sh(cmd, args, { cwd, timeoutMs: HOST_TIMEOUT_MS, env: { ...process.env, ...extraEnv, KUROCO_ACCEPT: JSON.stringify({ versionListUrl, caFile, storeDir, target: T, shas, shapes: shapesCfg, foreign: foreignCfg, v2: v2Cfg, public: publicCfg, stepTimeoutMs: HOST_STEP_TIMEOUT_MS, quietMs: HOST_QUIET_MS, pendingWindowMs: HOST_PENDING_WINDOW_MS }) } })
   const lines = r.out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return { raw: l } } })
   const checks = lines.filter((l) => 'check' in l)
   const hits = server.hits.slice(from).map((h) => h.path)
@@ -303,7 +303,8 @@ async function runHost(label, cmd, args, cwd, storeDir) {
 // 4. Node
 const runs = []
 runs.push(await runHost('node', process.execPath, ['host.mjs'], HOST, join(OUT, 'store-node')))
-runs.push(await runHost('public-node', process.execPath, ['host-public.mjs'], HOST, join(OUT, 'store-public-node')))
+// 公開 singleton は取得許可を差し替えられないので、fixture の CA は process の追加 CA として渡す
+runs.push(await runHost('public-node', process.execPath, ['host-public.mjs'], HOST, join(OUT, 'store-public-node'), { NODE_EXTRA_CA_CERTS: caFile }))
 
 // 5. Bun 単体実行ファイル（node_modules の無い場所で実行する）
 const bunVersion = await must('bun --version', 'bun', ['--version'])
@@ -313,7 +314,7 @@ const binInfo = { bytes: statSync(bin).size, sha256: sha(readFileSync(bin)) }
 runs.push(await runHost('bun-standalone', bin, [], RUN_BUN, join(OUT, 'store-bun')))
 const binPublic = join(BIN_DIR, 'kuroco-host-public')
 await must('bun build --compile (public)', 'bun', ['build', '--compile', 'host-public.mjs', '--outfile', binPublic], { cwd: HOST })
-runs.push(await runHost('public-bun-standalone', binPublic, [], RUN_BUN, join(OUT, 'store-public-bun')))
+runs.push(await runHost('public-bun-standalone', binPublic, [], RUN_BUN, join(OUT, 'store-public-bun'), { NODE_EXTRA_CA_CERTS: caFile }))
 
 await server.close()
 
