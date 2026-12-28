@@ -137,3 +137,34 @@
   - 「Host には渡すが iframe へは出さない」値の経路は無い。`_meta['kuroco/auth/view']` は iframe に見せる値で、分けている相手は model と ledger。
 - 残作業へ追加: bantou #183 側が Host への通知、または iframe へ出さない Host 限定の経路を必要とするかの確認（相手の返信待ち）。必要となった場合は未実装で、sam の判断が要る。
 - この追記の commit の後に検査は再実行していない（変更はこの文書だけ）。
+
+## 2026-12-28 22:40 JST 追記: candidate（検証版）の準備と他担当への回答（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #28（未 merge・レビュー未受領）。これより上の記述は、この追記より前の状態。
+
+### 実施内容
+- CodeGraph #34 担当（agent-messenger の `p33xs64h`）の依頼で、PR #28 の `@kuroco/contract` / `@kuroco/runtime`（`./mcp-app` を含む）の候補アーカイブをローカルに作った。**remote へは push していない**。
+- local branch `candidates/cac9c54`（worktree `.git/kuroco-logs/cand-cac9c54-wt`）の head は `04cbd26`、親は source の `cac9c547bb8d38b18258c8d19e75fcf931accff6`。中身は `candidates/<source の SHA>/` の `SOURCE`・`SHA256SUMS`・tgz 2 つ。
+- sha256: contract=`c41f42d376988e5899ae64d3f4bb1981018c369659ff561a3f293e0a58281226`、runtime=`ffc275162654af9a54dd5ad8dcf99b7a55c18a704a6946313b2f69677eea91c9`。tgz の元は `.git/kuroco-logs/cand-out/`。
+- bantou #183 担当（`JAI280-TUI`）へ、adapter の型の原文と `callTool` / `close` の挙動を回答した。
+
+### 確認できた事実
+- `0282a1c` と `cac9c54` の差は `docs/handoff.md` だけで、`packages` と root の `package.json` / `package-lock.json` に差は無い。
+- tgz 2 つを別ディレクトリへ install し、`@kuroco/runtime/mcp-app` の import と `createAuthMcpApp({agents:{}})` の status 呼び出しが通った。
+- `SHA256SUMS` の照合は OK、worktree 内の tgz は `cand-out` と一致。
+
+### 途中の誤りと復旧
+- 最初の `git worktree add` が「path が既に存在する」で失敗し、既存の worktree `cand-wt`（`candidates/ddcb200`）の中で commit した（`bab122a`、親 `486a714`）。remote へは出ていない。
+- local の `candidates/ddcb200` を `486a714`（remote と同じ）へ戻し、新しい worktree で `bab122a` を cherry-pick して `04cbd26` を作った。`bab122a` は reflog にだけ残る。
+
+### 未実施・未検証
+- candidate の push。sam へ、配置してよいかと source の SHA を確認中で、返答が無い。依頼元の言う「sam-http の了承（13:22Z）」はこちらへ届いていない。
+- `cac9c54` を checkout しての pack の作り直しと digest の照合。
+- adapter の `close` 経由で、待っていた呼び出しが `auth_cancelled` で返る事の試験。
+- 実 Host・実 OAuth・実 CLI・Windows は、これまでと同じく未実測。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http の返答を読む。
+2. 配置の了承があれば `git -C .git/kuroco-logs/cand-cac9c54-wt push origin candidates/cac9c54` を実行し、`git ls-remote origin refs/heads/candidates/cac9c54` が `04cbd26` を指す事を確かめ、head の SHA と digest を `p33xs64h` と sam へ知らせる。
+3. source の SHA が変わる場合は、その commit で pack を作り直し、`candidates/<新しい SHA>/` で同じ形の commit を作る（版数は `0.1.0-rc.2` のままなので digest で区別する）。
+4. 了承されなければ、worktree `cand-cac9c54-wt` と local branch `candidates/cac9c54` を削除する。
