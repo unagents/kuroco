@@ -749,3 +749,28 @@ Host 担当の回答（未実測・親は未確認）
 1. `gh pr list --repo unagents/kuroco --head docs/24-close-handoff` でこの追記の PR の状態を読む。merge は sam / sam-http の判断を受けてから行う。
 2. `gh issue view 24 --repo unagents/kuroco --json state,closedByPullRequestsReferences` で #24 の状態と Development リンクを読む。
 3. 親 #23 の合流・配布・後始末は親の担当。指示が来たら `check_messages` で読んでから着手する。
+
+## 2026-12-29 08:46 JST 追記（最新）: 下流への共有と sam-http への報告を送信、PR #31 は判断待ち（#24）
+
+対象 branch: `docs/24-close-handoff`（PR #31、base develop `d93eac4`）。worktree: `.git/kuroco-logs/fix24-doc-wt`。この節は 08:45 JST の追記より新しい。
+
+### 実施した事
+- 下流への共有: bantou PR #206 の担当（agent-messenger の peer `yg25996e`）へ message を送信した（sam-http の 2026-12-28T23:36Z の指示）。内容は、develop が `d93eac4` に進んだ事、候補 `09bb917` との差が `docs/auth-contract.md`（1 行）と `docs/handoff.md` だけである事、候補の `SHA256SUMS` が再計算で 2 件とも一致した事、「既存の候補 `09bb917` と digest はそのまま使える」という見立て、未実施の点。
+- sam-http へ結果を報告した（完了した事、未達・未検証の事、判断を求める事 2 件）。
+- この追記の PR #31 を作成した（未 merge）。
+
+### 確認できた事実
+- 2 件の送信は、道具の結果が `Message sent` だった。相手が読んだかは確認していない。返信はこの追記の時点で届いていない。
+- PR #31 作成直後の読み戻し: #24 は CLOSED、`closedByPullRequestsReferences` は空。Actions の最新の run は `50967921564`（2026-12-22T03:59:18Z）のまま。develop `d93eac4`、main `cc5e1b7`。
+
+### 判断待ち（sam / sam-http）
+1. PR #31（`docs/handoff.md` の追記だけ）を develop へ通常 merge してよいか。
+2. #24 の Development リンクを手動で補完するか、未補完のままにするか。本文の keyword での後付けは試していない。
+
+### 未実施・未検証
+- 08:45 JST の追記の「未実施・未検証」から変わっていない。
+
+### 次に再開する手順
+1. `check_messages` で sam-http の返信を読む。
+2. merge の許可が在れば、`gh pr view 31 --repo unagents/kuroco --json state,headRefOid,files` で head と差分（`docs/handoff.md` だけ）を確かめ、`gh pr merge 31 --merge --match-head-commit <head>` で統合し、Actions の新しい run が無い事と main が `cc5e1b7` のままである事を読む。
+3. 許可が無い間は merge しない。main・workflow・正式公開には触れない。
