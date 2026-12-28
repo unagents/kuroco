@@ -597,3 +597,57 @@ Host 担当の回答（未実測・親は未確認）
 2. `git ls-remote origin refs/heads/feat/24-auth-runtime refs/heads/candidates/5d301f5` と PR #28 の head を読み、この追記の commit が push 済みか、候補が `e456386` のままかを確かめる。
 3. sam-http と jai-203-sam-3 へ、runtime の source SHA（`5d301f5`）と候補（`candidates/5d301f5` = `e456386`、digest 2 つ）を伝えたかを、送信の記録で確かめる。未送信なら送る。
 4. 指示が無ければ何も変えない。`packages/*/src` を変えた時は、新しい source SHA で候補を別 branch に作り直す（既存の候補 branch は書き換えない）。
+
+## 2026-12-29 08:03 JST 追記: 独立 review（17c2f43 / 5d301f5 / 0d9f47a）の結果と、Chrome での origin の隔離試験（#24）
+
+- 対象: branch `feat/24-auth-runtime`（worktree は local の `.git/kuroco-logs/auth24-wt`）。この追記の前の head は `0d9f47a`。候補は `candidates/5d301f5`（`e456386`、source `5d301f5`）で、この追記では変えていない。
+- 直前の追記との区別: 直前の追記の「`17c2f43` と `5d301f5` は独立 review を受けていない」「実ブラウザでの実測は未実施」は古い。下記が最新。
+
+### 実施内容と確認できた事実
+
+1. 独立 review（sam-http の 22:56Z の指示。会話の履歴を共有しない子で実行、読み取りの git だけ）
+   - 対象は `17c2f43`（試験と契約文書）、`5d301f5`（版数 0.1.0）、`0d9f47a`（handoff の追記）。判定は 3 つとも「このまま統合してよい」、指摘なし。
+   - review が確かめた事: `packages/runtime/test/auth.ts` の追加試験は `ancestorOrigins` の先頭を使う事を検査している（review の読みでは、末尾を使う実装に変えると落ちる。実際に変えて落とす事はしていない）。`docs/auth-contract.md` の `postMessage` の記述は実装と一致。`package-lock.json` の差分は版数 5 行だけ。`private: true` は維持。`e34f959..0d9f47a` で `packages/*/src` の変更は無い。
+   - review が確かめていない事: build・試験の実行、remote、候補の digest、push と PR の状態、実ブラウザ。契約文書の「`referrerpolicy` で値が `'null'` になる」という括弧内は、code からは確認できないブラウザの挙動の記述（下の実測では、Chrome で `referrerpolicy="no-referrer"` を付けても `'null'` にならなかった）。
+2. 認証画面（`ui://kuroco/auth`）の origin の隔離試験（実ブラウザ）
+   - 環境: この Mac の Chrome 159.0.8154.113（headless、一時 profile）、Node v24.16.0。Host と proxy は `http://127.0.0.1` の別 port（別 origin）。画面は候補 `candidates/5d301f5` の tgz から install した `@kuroco/runtime` 0.1.0 の `AUTH_APP_HTML` をそのまま使用。
+   - 実測 1（proxy は bantou #183 の担当の回答を写した自作。画面と同じ載せ方の probe で内側の値を読んだ）。6 通りとも、画面は `ui/initialize` → `ui/notifications/initialized` → `tools/call kuroco_auth_status` まで送った。
+     - 実形（外側 `sandbox="allow-scripts allow-same-origin"` + `referrerpolicy="no-referrer"`、内側 `allow-scripts allow-same-origin allow-forms`、`document.write`）: probe の `location.ancestorOrigins` は `[proxy, host]`、proxy から受けた `ev.origin` は proxy の origin。画面は一覧（登録なしの文面）を描いた。
+     - `srcdoc`、内側が opaque（`allow-same-origin` 無し）、内側に `referrerpolicy="no-referrer"`、外側の `referrerpolicy` 無し: いずれも `ancestorOrigins` は `[proxy, host]`、`ev.origin` は proxy の origin。
+     - 外側から `allow-same-origin` を外す（proxy が opaque）: `ancestorOrigins` は `["null", host]`、`ev.origin` は `null`。この場合は `contentDocument` が取れず `srcdoc` に落ちた。実装上、画面は `'*'` で送る側になる。
+   - 実測 2（proxy の script は bantou #183 の `packages/ui/mcp-app/sandbox-proxy.html` 17-79 行の原文。担当（21wegmiu）の 2026-12-28T22:59Z の返信の貼付をそのまま使用。配信は `/` だけで、CSP header は付けていない）。3 通りとも、Host に `ui/notifications/sandbox-proxy-ready` → `ui/initialize` → `ui/notifications/initialized` → `tools/call kuroco_auth_status` が届いた。
+     - 実物の属性: Host が proxy から受けた `ev.origin` は proxy の origin。
+     - 外側から `allow-same-origin` を外す: `ev.origin` は `null`。
+     - `params.sandbox="allow-scripts allow-forms"`（内側が opaque）: `ev.origin` は proxy の origin。
+   - この実測の限界:
+     - 画面の送り先（targetOrigin）は、画面自身の値を直接読んでいない。probe の値と実装（`ancestorOrigins[0]`）からの導出。
+     - 実測 2 では内側の `ancestorOrigins` を読んでいない（実測 1 だけ）。
+     - origin の違う message を捨てる側は、実ブラウザでは測っていない（`node:vm` の試験だけ）。
+   - sam-http の判断（22:59Z）: Chrome の隔離実測を採用。Safari の可視 window を開く必要はない。実 Host の WKWebView / Tauri の origin は、Host 担当の既存の隔離試験から実測できる範囲だけ連携する（他アプリの操作と、広範なブラウザ調査は不要）。独立 review の完了と、配布・受入の前提の準備を優先する。
+3. Host 担当（21wegmiu、bantou #183）から得た fixture の情報（source の読み取り。実行時の値は未計測との事）
+   - proxy の origin の scheme は `mcpappsandbox`（Rust 側の test は `mcpappsandbox://localhost/`）。外側 iframe は `sandbox="allow-scripts allow-same-origin"`、`referrerpolicy="no-referrer"`、`allow` 属性なし。
+   - proxy は Host からの message を `postMessage(d, "*")` で内側へ中継する。画面が見るのは `ev.origin` なので、実測 2 ではこの中継のまま受かった。
+
+### 変更ファイル
+
+- この追記（`docs/handoff.md`）だけ。契約・公開 I/F・`packages/*/src` の変更は無い。
+- 試験の script と結果は local だけ（repo には無い）: `.git/kuroco-logs/origin-probe/probe.mjs`、`probe2.mjs`、`result.json`、`result2.json`。
+
+### 未実施・未検証
+
+- 実機の origin（`mcpappsandbox://`）での `ancestorOrigins[0]` と `ev.origin` の実値、両者が一致するか。食い違うと、画面は正当な message を捨てて初期化が止まる。
+- WKWebView / Safari、Firefox、Windows、bantou の CSP header の下での動作、実 OAuth。
+- origin の違う message を捨てる側の実ブラウザでの確認。
+- main / develop への merge、workflow の設定変更、tag、Release、npm publish はしていない（main と workflow の設定変更は sam-http の承認待ちで、実行禁止）。
+
+### 残作業・阻害要因
+
+- Host 担当へ、既存の隔離試験で読める範囲の実機の値（proxy 内または View 内の `location.ancestorOrigins`、View が proxy から受ける `ev.origin`）を照会し、23:02Z に返信を受けた。Host 側の既存の記録と source（`.scratch/mca-183/accept`、`wt-parent/packages`、handoff.md、`accept/evidence.md`）にはその 2 値を実機で読んだ箇所が無く、`mcpappsandbox://` の実 origin の文字列と、`ancestorOrigins[0]` と `ev.origin` が実機で一致するかは Host 側でも未計測。Host 側の隔離 app は稼働中だが、SB の fixture が未受領で実 Host の結合は未実施との事。新しい試験の追加は指示が無いので行われていない。実機で値が取れた時点で共有を受ける約束。
+- #27 → #28 の統合と正式公開は、sam-http の判断待ち。
+
+### 次に再開する手順
+
+1. agent-messenger の `check_messages` で、Host 担当（21wegmiu）と sam-http の返信を読む。
+2. 実機の `ancestorOrigins[0]` と `ev.origin` が届いたら、一致するかを確かめる。食い違う時は、`packages/runtime/src/mcp-app-html.ts` の 42-54 行（`parentOrigin` の決め方と受信の検査）の扱いを sam-http に照会する（独断で契約を変えない）。
+3. 隔離試験をやり直す時は `cd .git/kuroco-logs/origin-probe && node probe.mjs && node probe2.mjs`（local の `cand-5d301f5-smoke` に install 済みの runtime を使う。無ければ候補の tgz から install し直す）。
+4. 統合・公開の指示が出たら、remote の `feat/24-auth-runtime` と `candidates/5d301f5` の SHA、候補の `SHA256SUMS` を照合してから進める。
