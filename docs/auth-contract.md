@@ -203,5 +203,5 @@ export const sonnet = defineModel((options) => ({
 - request への応答は、画面が送った `id` と同じ `id` の物だけを受ける。`error` を持つ応答は失敗として扱い、Host の error の文面は画面に出さない。
 - 画面は、`ev.source` が親 window でない message と、`jsonrpc` が `'2.0'` でない message を無視する。
 - 応答が来ない時の期限は画面側に無い（待ち続ける）。
-- `postMessage` の送り先と受信元（sam-http の判断 `bb-n4wuj6`: `'*'` の無条件の利用は不可）: 画面は親の origin を `location.ancestorOrigins[0]` から読む。取れた時（値が在り `'null'` でない）は、送り先をその origin に限り、`ev.origin` がその origin でない message を無視する。取れない時（親が opaque origin、`ancestorOrigins` の無い環境）だけ `'*'` で送り、受信は上の 2 点（`ev.source` が親 window、応答は画面が送った `id` と同じ物だけ）で限る。
+- `postMessage` の送り先と受信元（sam-http の判断 `bb-n4wuj6`: `'*'` の無条件の利用は不可）: 画面は親の origin を `location.ancestorOrigins[0]` から読む。取れた時（値が在り `'null'` でない）は、送り先をその origin に限り、`ev.origin` がその origin でない message を無視する。入れ子（Host → Sandbox proxy → 画面）の時は先頭（直近の親）を使う。取れない時（`ancestorOrigins` の無い環境、値が空、値が `'null'`（親が opaque origin、または iframe の `referrerpolicy` で伏せられた時）、読み取りが例外になる時）だけ `'*'` で送る。その時の受信は、通知も応答も `ev.source` が親 window である物に限り、応答はさらに画面が送った `id` と同じ物に限る。
 - iframe の載せ方（sandbox の実値、View の実 origin）は、この節では定めていない（10 節の未確定に準じる。実 Host / 実ブラウザでの実測は未実施）。

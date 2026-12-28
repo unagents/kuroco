@@ -474,6 +474,15 @@ test('mcp app: 画面は親の origin が取れる時は送り先と受信元を
   await a.deliver({ source: a.parent, origin: HOST, data: ok(id) })
   assert.deepEqual(a.sent.slice(1).map((s) => [s.msg.method, s.target]), [['ui/notifications/initialized', HOST], ['tools/call', HOST]])
 
+  // 入れ子（Host → Sandbox proxy → 画面）の時は先頭（直近の親）の origin を使い、top の origin は使わない
+  const PROXY = 'https://proxy.example'
+  const n = runView(html, [PROXY, HOST])
+  assert.equal(n.sent[0]?.target, PROXY)
+  await n.deliver({ source: n.parent, origin: HOST, data: ok(n.sent[0]?.msg.id) })
+  assert.equal(n.sent.length, 1)
+  await n.deliver({ source: n.parent, origin: PROXY, data: ok(n.sent[0]?.msg.id) })
+  assert.deepEqual(n.sent.slice(1).map((s) => [s.msg.method, s.target]), [['ui/notifications/initialized', PROXY], ['tools/call', PROXY]])
+
   // 親の origin が取れない時（ancestorOrigins が無い / opaque origin の 'null' / 空）
   for (const origins of [undefined, ['null'], []]) {
     const b = runView(html, origins)
