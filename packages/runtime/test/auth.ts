@@ -528,6 +528,14 @@ test('mcp app: 取消と close は試行を auth_cancelled で終わらせ、保
   // 対話に答えないまま Host が終わる時
   v = view(await app.callTool(T.start, { agent: 'agent-p', method: 'device' }))
   assert.equal(v.state, 'interaction')
+  // 表示に答えて承認待ちの呼び出しがある間に close する。待っていた呼び出しは auth_cancelled で返る
+  const held = app.callTool(T.respond, { attemptId: v.attemptId, requestId: v.requestId, response: { kind: 'deviceCode', shown: true } })
+  await sleep(30)
+  await app.close()
+  const heldView = view(await held)
+  assert.equal(heldView.state, 'failed')
+  assert.equal(heldView.error?.code, 'auth_cancelled')
+  // close は複数回呼べる
   await app.close()
   const gone = await app.callTool(T.respond, { attemptId: v.attemptId, requestId: v.requestId, response: { kind: 'deviceCode', shown: true } })
   assert.equal(view(gone).error?.code, 'auth_interaction_invalid')

@@ -168,3 +168,23 @@
 2. 配置の了承があれば `git -C .git/kuroco-logs/cand-cac9c54-wt push origin candidates/cac9c54` を実行し、`git ls-remote origin refs/heads/candidates/cac9c54` が `04cbd26` を指す事を確かめ、head の SHA と digest を `p33xs64h` と sam へ知らせる。
 3. source の SHA が変わる場合は、その commit で pack を作り直し、`candidates/<新しい SHA>/` で同じ形の commit を作る（版数は `0.1.0-rc.2` のままなので digest で区別する）。
 4. 了承されなければ、worktree `cand-cac9c54-wt` と local branch `candidates/cac9c54` を削除する。
+
+## 2026-12-28 22:32 JST 追記: adapter の close の試験を追加（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #28（未 merge・レビュー未受領）。これより上の記述は、この追記より前の状態。
+
+### 実施内容
+- `packages/runtime/test/auth.ts` の「mcp app: 取消と close …」の試験に、承認待ちの `respond` がある間に `close` する検査を足した。待っていた呼び出しは state `failed`・code `auth_cancelled` で返る。`close` を 2 回呼べる事も見ている。
+- 変更は試験ファイルとこの文書だけ。`packages/*/src` は変えていない。
+
+### 検証（この commit の前の作業ツリーで実行）
+- `npm run typecheck`: exit 0
+- `npm run test:node` / `npm run test:bun`: exit 0（auth 13/13）
+- `npm run acceptance` / `npm run acceptance:mutation`: exit 0
+
+### 前の追記からの変更点
+- 前の追記の「未実施・未検証」のうち、「adapter の `close` 経由で、待っていた呼び出しが `auth_cancelled` で返る事の試験」は、この追記で実施済みになった。他の項目は変わっていない。
+- candidate（local branch `candidates/cac9c54`、head `04cbd26`）は source `cac9c54` のままで、この commit を含まない。remote へは push していない。sam の返答は無い。
+
+### 次に再開する手順
+- 前の追記の「次に再開する手順」と同じ。
