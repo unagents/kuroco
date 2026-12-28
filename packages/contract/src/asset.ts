@@ -1,5 +1,6 @@
 import { IssueCollector, isObject, join, rejectUnknownKeys, reqArray, reqObject, reqString, type JsonObject, type Validation } from './result.js'
 import { PLUGIN_ID_PATTERN, VERSION_PATTERN, checkPackRelativePath } from './paths.js'
+import { AUTH_EXPORT_NAME, checkAuthSchema, type AuthSchema } from './auth.js'
 
 /** 配布アセットの根に置く manifest の名前。 */
 export const ASSET_MANIFEST_FILE = 'manifest.json'
@@ -20,6 +21,8 @@ export interface AssetAgent {
   entry: string
   models: AssetModel[]
   defaultModel: string
+  /** 任意。認証の宣言。省略 = 認証の契約に未対応。methods が空 = 認証不要。 */
+  auth?: AuthSchema
 }
 export interface AssetManifest {
   /** アセット自身の版。 */
@@ -86,7 +89,7 @@ export function validateAssetManifest(v: unknown): Validation<AssetManifest> {
     if (!PLUGIN_ID_PATTERN.test(name) || isReservedName(name)) { c.add(p, 'invalid_name', 'agent name must match [a-z0-9][a-z0-9._-]{0,63} and not be reserved'); continue }
     const a = (rawAgents as JsonObject)[name]
     if (!isObject(a)) { c.add(p, 'type', 'agent must be an object'); continue }
-    rejectUnknownKeys(c, p, a, ['entry', 'models', 'defaultModel'])
+    rejectUnknownKeys(c, p, a, ['entry', 'models', 'defaultModel', 'auth'])
     const rawEntry = reqString(c, p, a, 'entry')
     const entry = rawEntry?.startsWith('./') ? rawEntry.slice(2) : rawEntry
     if (entry !== undefined) {
@@ -94,7 +97,16 @@ export function validateAssetManifest(v: unknown): Validation<AssetManifest> {
       if (err !== undefined) c.add(join(p, 'entry'), 'path', err)
     }
     const m = checkAssetModels(c, p, a)
-    if (entry !== undefined && m !== undefined) agents[name] = { entry, models: m.models, defaultModel: m.defaultModel }
+    const auth = a['auth'] === undefined ? undefined : checkAuthSchema(c, join(p, 'auth'), a['auth'])
+    // 認証の実装は named export `auth`。モデルの export は key の名前で選ぶので、同じ名前の key とは両立しない
+    if (a['auth'] !== undefined && m?.models.some((x) => x.key === AUTH_EXPORT_NAME) === true) {
+      c.add(join(p, 'auth'), 'export_conflict', `a model key named ${AUTH_EXPORT_NAME} cannot be used together with auth`)
+    }
+    if (entry !== undefined && m !== undefined) {
+      agents[name] = auth === undefined
+        ? { entry, models: m.models, defaultModel: m.defaultModel }
+        : { entry, models: m.models, defaultModel: m.defaultModel, auth }
+    }
   }
   return c.done(() => ({ version: version as string, agents }))
 }

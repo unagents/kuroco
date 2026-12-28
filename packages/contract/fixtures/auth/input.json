@@ -1,0 +1,23 @@
+{
+  "comment": "schema.json の valid[0] に照らす。値はすべて合成。",
+  "valid": [
+    { "method": "api-key", "values": { "apiKey": "synthetic-key" } },
+    { "method": "api-key", "values": { "apiKey": "synthetic-key", "endpoint": "https://api.example.invalid", "retries": 3, "beta": false } },
+    { "method": "api-key", "values": { "apiKey": "synthetic-key", "endpoint": "" } },
+    { "method": "browser" },
+    { "method": "device" }
+  ],
+  "invalid": [
+    { "description": "宣言に無い方式", "expect": ["method:unknown_method"], "input": { "method": "password" } },
+    { "description": "method が無い", "expect": ["method:required"], "input": { "values": {} } },
+    { "description": "form に values が無い", "expect": ["values:required"], "input": { "method": "api-key" } },
+    { "description": "必須の欄が無い", "expect": ["values.apiKey:required"], "input": { "method": "api-key", "values": {} } },
+    { "description": "必須の欄が空文字", "expect": ["values.apiKey:required"], "input": { "method": "api-key", "values": { "apiKey": "" } } },
+    { "description": "型が違う", "expect": ["values.retries:type"], "input": { "method": "api-key", "values": { "apiKey": "synthetic-key", "retries": "3" } } },
+    { "description": "宣言に無い欄", "expect": ["values.extra:unknown_key"], "input": { "method": "api-key", "values": { "apiKey": "synthetic-key", "extra": "x" } } },
+    { "description": "oauth に values", "expect": ["values:unexpected"], "input": { "method": "browser", "values": { "code": "synthetic" } } },
+    { "description": "deviceCode に values", "expect": ["values:unexpected"], "input": { "method": "device", "values": {} } },
+    { "description": "最上位の未知の欄", "expect": ["agent:unknown_key"], "input": { "method": "browser", "agent": "other" } },
+    { "description": "object でない", "expect": [":type"], "input": "api-key" }
+  ]
+}

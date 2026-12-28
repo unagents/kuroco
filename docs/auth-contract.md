@@ -1,0 +1,141 @@
+# 認証の共通契約（#23 AUTH-K）
+
+状態: 契約候補（型・検査・合成 fixture）。runtime の実装（試行管理・保護 store・MCP App adapter・`AgentInfo.auth`）は #24。
+正本の型は `packages/contract/src/auth.ts`、fixture は `packages/contract/fixtures/auth/`、試験は `packages/contract/test/auth.ts`。
+
+## 1. 前提（2026-12-28 の合意）
+
+- `loadAgent(url, options): Promise<void>` は配布物の取得・検証・登録だけ。認証は行わない。
+- 利用側は `kuroco.agents[name].auth`（`schema` / `status` / `authenticate`）だけを使う。認証のための最上位メソッドは足さない。
+- `listAgents` / `createAgent` / `removeAgent` と `Model.query` / `abort` の既存契約は変えない。
+- query・generate・update の実行中に認証画面を出さない。認証は設定段階の明示操作。
+
+## 2. 責務
+
+| 主体 | 持つ物 | 持たない物 |
+|---|---|---|
+| Plugin | 宣言 schema、個別の検証、OAuth の state / PKCE / redirect URI と code 交換・更新、CLI の起動・入力・停止 | Host の UI、試行の相関、保護 store の実装 |
+| Kuroco | 入力の受付と schema 検査、試行の管理（相関・期限・取消・並行拒否）、保護保存、Plugin への利用時参照、共通 MCP App adapter | provider 固有の OAuth / CLI / GUI、特定の秘密管理製品への依存 |
+| Host（Bantou / CodeGraph） | 表示、リンクを開く、秘密入力の受け取り、取消 | Plugin ごとの HTML・provider 分岐 |
+
+## 3. 宣言（配布 manifest）
+
+`agents.<name>.auth` は任意。`kuroco.agents[name].auth.schema` は Plugin のコードを import せずに読める。
+
+```json
+{ "entry": "./agent-a.mjs", "models": [{ "key": "Model A", "value": "model-a" }], "defaultModel": "Model A",
+  "auth": { "methods": [
+    { "type": "form", "id": "api-key", "label": "API key",
+      "fields": [{ "key": "apiKey", "label": "API key", "type": "string", "required": true, "secret": true }] },
+    { "type": "oauth", "id": "browser", "label": "Sign in with browser" },
+    { "type": "deviceCode", "id": "device", "label": "Sign in with a device code" }
+  ] } }
+```
+
+- `auth` 省略 = 認証の契約に未対応の Plugin（`schema` は `null`、状態は `unsupported`）。既存の rc.2 の manifest はそのまま通る。
+- `methods` が空 = 認証不要（状態は `not_required`）。
+- `oauth` / `deviceCode` は `type` / `id` / `label` だけ。URL・code・client の値・秘密の既定値は未知の欄として拒否する（実行時に Plugin が出す）。
+- form の field は `key` / `label` / `type`（string | number | boolean）/ `required` / `secret`（必須。true は string だけ）/ `description`。
+- `auth` を宣言したエージェントは、モデルの key に `auth` を使えない（`export_conflict`）。宣言しない既存 manifest は影響を受けない。
+
+## 4. 利用側の I/F
+
+```ts
+interface AgentAuthHandle {
+  readonly schema: AuthSchema | null
+  status(): Promise<AuthStatus>
+  authenticate(input: AuthInput, interaction?: AuthInteraction): Promise<AuthStatus>
+}
+interface AuthStatus { state: AuthState; method?: string; expiresAt?: string; detail?: string }
+interface AuthInput { method: string; values?: Record<string, string | number | boolean> }
+interface AuthInteraction {
+  readonly supports: readonly AuthInteractionKind[]
+  request(req: AuthInteractionRequest): Promise<AuthInteractionResponse>
+  readonly signal?: AbortSignal
+}
+```
+
+状態は 6 つで、互いに区別する: `unsupported`（未対応 Plugin）/ `not_required`（認証不要）/ `unconfigured`（未設定）/ `authenticated` / `expired`（期限切れ）/ `invalid`（無効）。
+`AuthStatus` は未知の欄を拒否する。秘密を載せる場所は無い。
+
+`authenticate` の結末:
+
+- 通常の結末は `AuthStatus` で返す（`authenticated`、資格が拒否された時の `invalid` など）。
+- それ以外は `KurocoError` で拒否する。失敗分類は既存の 8 つのままで、code で判別する。
+
+| code | 分類 | 意味 |
+|---|---|---|
+| `auth_unsupported` | unsupported | Plugin が未対応 |
+| `auth_not_required` | unsupported | 認証不要のエージェントへの authenticate |
+| `auth_interaction_unsupported` | unsupported | Host がその対話に未対応、または interaction なし |
+| `auth_callback_unreachable` | unsupported | callback に到達できず、代替も無い |
+| `auth_store_unavailable` | unsupported | 保護 store が接続されていない |
+| `auth_input_invalid` | contract | 入力が schema に合わない |
+| `auth_interaction_invalid` | contract | 対話の要求・応答が契約に合わない（種類の違う応答を含む） |
+| `auth_status_invalid` | contract | Plugin が返した状態が契約に合わない |
+| `auth_export_invalid` | contract | `defineAuth` を通していない export |
+| `auth_attempt_conflict` | start | 同じ agent の試行が進行中 |
+| `auth_failed` | run | Plugin の認証処理の失敗（非機密の文面だけ） |
+| `auth_timeout` | run | 試行の期限切れ |
+| `auth_cancelled` | aborted | 取消 |
+
+## 5. 対話要求（Plugin → Host）
+
+操作の要否は Plugin が決める。Host は `supports` に挙げた種類だけを実行し、未対応の種類は `auth_interaction_unsupported` になる。
+
+| kind | 要求 | 応答 | 用途 |
+|---|---|---|---|
+| `openLink` | `url` | `opened` | ブラウザで URL を開く。https（userinfo なし）か loopback の http だけ |
+| `callback` | `expiresAt?` | `reachable` | Plugin 側が承認 callback を待っている事の通知。受信は Plugin（CLI / SDK）が行う |
+| `code` | `label?` | `code` | 認可 code の入力（callback に到達できない時の代替） |
+| `deviceCode` | `userCode`, `verificationUri`, `verificationUriComplete?`, `expiresAt?` | `shown` | device code の表示 |
+| `secret` | `fields` | `values` | 秘密入力 |
+
+- callback 到達不可: Host が `reachable: false` を返したら、Plugin は `code` へ切り替えるか `auth_callback_unreachable` で明示して失敗する。黙って待ち続けない。
+- 応答は対応する要求に照らして検査する。種類の違う応答・未知の欄・要求していない値は拒否する。
+
+## 6. Plugin 側の I/F
+
+```ts
+import { defineAuth, defineModel } from '@kuroco/contract'
+export const auth = defineAuth({
+  async status({ agent, store }) { /* store.get() と実行先の状態から AuthStatus を返す */ },
+  async authenticate(input, ctx) { /* 検証・OAuth・CLI ログイン。成功したら ctx.store.set(...) */ },
+})
+export const sonnet = defineModel((options) => ({
+  async query({ prompt }, context) { const credential = await auth.credential() /* 利用時参照 */ },
+  async abort() {},
+}))
+```
+
+- named export の名前は `auth` で固定。`defineAuth` を通していない export は受け付けない（型だけの準拠は通さない）。
+- `AuthContext`: `attemptId` / `agent` / `signal`（取消と期限で abort）/ `expiresAt`（epoch ms）/ `supports` / `interact(req)` / `store`（`get` / `set` / `clear`）。
+- CLI spawn 型は process の起動・入力・停止を Plugin が持ち、`signal` で止める。TS / SDK 型は実装の中で直接処理する。どちらも同じ `AuthImplementation`。
+- 既存 CLI の正規の保存先を使う Plugin は、`store` へ秘密を複製しない。
+- `auth.credential()` は、runtime がその agent の保護 store を接続した後だけ読める（未接続は `auth_store_unavailable`）。
+
+## 7. 秘密の非露出
+
+- 宣言・`AuthStatus`・失敗の文面・検査の issue に、秘密・認可 URL・code を載せない。検査の issue は path と code と型だけで、入力の値を含めない（試験あり）。
+- Plugin が未知の欄を付けた状態を返したら `auth_status_invalid` にし、利用側へ通さない（試験あり）。
+- 保存先は agent ごとの保護 store だけ。`agents.json`・一般イベント・ログ・model へ出さない（保存と権限の実装は #24）。
+
+## 8. 試行（#24 が実装する規約）
+
+- 試行は agent ごとに同時に 1 つ。進行中の 2 つ目は `auth_attempt_conflict`。
+- 終端はちょうど 1 回。取消は `auth_cancelled`、期限は `auth_timeout`。終端の後の入力・callback・応答は捨てる。
+- 対話の応答は、その試行のその要求にだけ届ける。別の agent・別の試行・別の要求への配送は拒否する。
+- 失敗・取消・期限の時は保護 store を変更しない。
+
+## 9. 互換
+
+- `auth` の無い manifest・`auth` export の無い Plugin は今までどおり動く。`schema` は `null`、`status()` は `unsupported`、`authenticate()` は `auth_unsupported`。
+- `validateAssetManifest` は `auth` を任意の欄として受ける。rc.2 の runtime は台帳へ `entry` / `models` / `defaultModel` だけを写すので、この契約だけを入れても既存の登録・実行は変わらない（既存試験で確認）。
+- 台帳（`agents.json`）へ宣言を保持する変更と `AgentInfo.auth` の追加は #24。
+
+## 10. この契約候補で未確定・未検証の物
+
+- 保護 store の実体（保存先・権限・暗号化の要否）と、`attachAuthStore` を呼ぶ時機。
+- 試行の既定の期限。
+- MCP App adapter の tool / resource の名前と HTML。
+- 実 OAuth・実 CLI・実 Host（Bantou / CodeGraph）での実測。ここの試験は合成 fixture だけ。

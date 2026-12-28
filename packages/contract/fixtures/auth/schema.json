@@ -1,0 +1,40 @@
+{
+  "valid": [
+    {
+      "methods": [
+        {
+          "type": "form", "id": "api-key", "label": "API key",
+          "fields": [
+            { "key": "apiKey", "label": "API key", "type": "string", "required": true, "secret": true },
+            { "key": "endpoint", "label": "Endpoint", "type": "string", "required": false, "secret": false, "description": "optional" },
+            { "key": "retries", "label": "Retries", "type": "number", "required": false, "secret": false },
+            { "key": "beta", "label": "Beta", "type": "boolean", "required": false, "secret": false }
+          ]
+        },
+        { "type": "oauth", "id": "browser", "label": "Sign in with browser" },
+        { "type": "deviceCode", "id": "device", "label": "Sign in with a device code" }
+      ]
+    },
+    { "methods": [] }
+  ],
+  "invalid": [
+    { "description": "methods が無い", "expect": ["methods:required"], "input": {} },
+    { "description": "未知の方式", "expect": ["methods[0].type:enum"], "input": { "methods": [{ "type": "password", "id": "a", "label": "A" }] } },
+    { "description": "oauth に実行時の URL を固定", "expect": ["methods[0].authorizationUrl:unknown_key"], "input": { "methods": [{ "type": "oauth", "id": "a", "label": "A", "authorizationUrl": "https://auth.example.invalid/authorize" }] } },
+    { "description": "deviceCode に code を固定", "expect": ["methods[0].userCode:unknown_key"], "input": { "methods": [{ "type": "deviceCode", "id": "a", "label": "A", "userCode": "SYN-0000" }] } },
+    { "description": "form に秘密の既定値を固定", "expect": ["methods[0].fields[0].value:unknown_key"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "k", "label": "K", "type": "string", "required": true, "secret": true, "value": "synthetic" }] }] } },
+    { "description": "方式の id が重複", "expect": ["methods[1].id:duplicate"], "input": { "methods": [{ "type": "oauth", "id": "a", "label": "A" }, { "type": "deviceCode", "id": "a", "label": "B" }] } },
+    { "description": "方式の id が不正", "expect": ["methods[0].id:invalid_id"], "input": { "methods": [{ "type": "oauth", "id": "Bad Id", "label": "A" }] } },
+    { "description": "方式の id が予約名", "expect": ["methods[0].id:invalid_id"], "input": { "methods": [{ "type": "oauth", "id": "constructor", "label": "A" }] } },
+    { "description": "label が無い", "expect": ["methods[0].label:required"], "input": { "methods": [{ "type": "oauth", "id": "a" }] } },
+    { "description": "form の fields が空", "expect": ["methods[0].fields:empty"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [] }] } },
+    { "description": "form の fields が無い", "expect": ["methods[0].fields:required"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A" }] } },
+    { "description": "field の key が重複", "expect": ["methods[0].fields[1].key:duplicate"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "k", "label": "K", "type": "string", "required": true, "secret": false }, { "key": "k", "label": "K2", "type": "string", "required": true, "secret": false }] }] } },
+    { "description": "field の key が予約名", "expect": ["methods[0].fields[0].key:invalid_key"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "then", "label": "K", "type": "string", "required": true, "secret": false }] }] } },
+    { "description": "field の型が未知", "expect": ["methods[0].fields[0].type:enum"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "k", "label": "K", "type": "password", "required": true, "secret": false }] }] } },
+    { "description": "秘密属性が無い", "expect": ["methods[0].fields[0].secret:required"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "k", "label": "K", "type": "string", "required": true }] }] } },
+    { "description": "string 以外の秘密", "expect": ["methods[0].fields[0].secret:secret_type"], "input": { "methods": [{ "type": "form", "id": "a", "label": "A", "fields": [{ "key": "k", "label": "K", "type": "number", "required": true, "secret": true }] }] } },
+    { "description": "最上位の未知の欄", "expect": ["clientSecret:unknown_key"], "input": { "methods": [], "clientSecret": "synthetic" } },
+    { "description": "object でない", "expect": [":type"], "input": [] }
+  ]
+}

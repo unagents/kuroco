@@ -1,0 +1,24 @@
+{
+  "valid": [
+    { "state": "unsupported" },
+    { "state": "not_required" },
+    { "state": "unconfigured" },
+    { "state": "unconfigured", "detail": "sign in is needed" },
+    { "state": "authenticated", "method": "api-key" },
+    { "state": "authenticated", "method": "browser", "expiresAt": "2027-01-01T00:00:00Z" },
+    { "state": "expired", "method": "browser", "expiresAt": "2026-01-01T00:00:00.000Z" },
+    { "state": "invalid", "method": "api-key", "detail": "the key was rejected" }
+  ],
+  "invalid": [
+    { "description": "未知の状態", "expect": ["state:enum"], "input": { "state": "ok" } },
+    { "description": "state が無い", "expect": ["state:enum"], "input": {} },
+    { "description": "秘密を未知の欄で返す", "expect": ["token:unknown_key"], "input": { "state": "authenticated", "method": "api-key", "token": "synthetic-token" } },
+    { "description": "未設定に method", "expect": ["method:unexpected"], "input": { "state": "unconfigured", "method": "api-key" } },
+    { "description": "無効に期限", "expect": ["expiresAt:unexpected"], "input": { "state": "invalid", "expiresAt": "2027-01-01T00:00:00Z" } },
+    { "description": "期限が ISO 8601 でない", "expect": ["expiresAt:timestamp"], "input": { "state": "authenticated", "expiresAt": "tomorrow" } },
+    { "description": "期限が数値", "expect": ["expiresAt:timestamp"], "input": { "state": "authenticated", "expiresAt": 1798761600000 } },
+    { "description": "method が id の形でない", "expect": ["method:type"], "input": { "state": "authenticated", "method": "Bad Id" } },
+    { "description": "detail が文字列でない", "expect": ["detail:type"], "input": { "state": "invalid", "detail": { "token": "synthetic" } } },
+    { "description": "object でない", "expect": [":type"], "input": "authenticated" }
+  ]
+}

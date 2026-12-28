@@ -1,0 +1,48 @@
+{
+  "comment": "値はすべて合成。example.invalid は解決されない。",
+  "requests": {
+    "valid": [
+      { "kind": "openLink", "url": "https://auth.example.invalid/authorize?state=synthetic" },
+      { "kind": "openLink", "url": "http://127.0.0.1:8123/start" },
+      { "kind": "callback" },
+      { "kind": "callback", "expiresAt": "2027-01-01T00:00:00Z" },
+      { "kind": "code" },
+      { "kind": "code", "label": "Authorization code" },
+      { "kind": "deviceCode", "userCode": "SYN-1234", "verificationUri": "https://device.example.invalid/activate" },
+      { "kind": "deviceCode", "userCode": "SYN-1234", "verificationUri": "https://device.example.invalid/activate", "verificationUriComplete": "https://device.example.invalid/activate?user_code=SYN-1234", "expiresAt": "2027-01-01T00:00:00Z" },
+      { "kind": "secret", "fields": [{ "key": "passphrase", "label": "Passphrase", "type": "string", "required": true, "secret": true }] }
+    ],
+    "invalid": [
+      { "description": "未知の種類", "expect": ["kind:enum"], "input": { "kind": "runCommand", "command": "x" } },
+      { "description": "http の外部 URL", "expect": ["url:url"], "input": { "kind": "openLink", "url": "http://auth.example.invalid/authorize" } },
+      { "description": "userinfo 付きの URL", "expect": ["url:url"], "input": { "kind": "openLink", "url": "https://user:pass@auth.example.invalid/" } },
+      { "description": "scheme が file", "expect": ["url:url"], "input": { "kind": "openLink", "url": "file:///etc/hosts" } },
+      { "description": "scheme が javascript", "expect": ["url:url"], "input": { "kind": "openLink", "url": "javascript:alert(1)" } },
+      { "description": "url が無い", "expect": ["url:required"], "input": { "kind": "openLink" } },
+      { "description": "openLink に未知の欄", "expect": ["token:unknown_key"], "input": { "kind": "openLink", "url": "https://auth.example.invalid/", "token": "synthetic" } },
+      { "description": "callback の期限が不正", "expect": ["expiresAt:timestamp"], "input": { "kind": "callback", "expiresAt": "soon" } },
+      { "description": "deviceCode に userCode が無い", "expect": ["userCode:required"], "input": { "kind": "deviceCode", "verificationUri": "https://device.example.invalid/activate" } },
+      { "description": "deviceCode の確認先が https でない", "expect": ["verificationUri:url"], "input": { "kind": "deviceCode", "userCode": "SYN-1234", "verificationUri": "ftp://device.example.invalid/" } },
+      { "description": "secret の fields が空", "expect": ["fields:empty"], "input": { "kind": "secret", "fields": [] } },
+      { "description": "object でない", "expect": [":type"], "input": null }
+    ]
+  },
+  "responses": {
+    "valid": [
+      { "request": { "kind": "openLink", "url": "https://auth.example.invalid/authorize" }, "input": { "kind": "openLink", "opened": true } },
+      { "request": { "kind": "callback" }, "input": { "kind": "callback", "reachable": false } },
+      { "request": { "kind": "code" }, "input": { "kind": "code", "code": "synthetic-code" } },
+      { "request": { "kind": "deviceCode", "userCode": "SYN-1234", "verificationUri": "https://device.example.invalid/activate" }, "input": { "kind": "deviceCode", "shown": true } },
+      { "request": { "kind": "secret", "fields": [{ "key": "passphrase", "label": "Passphrase", "type": "string", "required": true, "secret": true }] }, "input": { "kind": "secret", "values": { "passphrase": "synthetic-passphrase" } } }
+    ],
+    "invalid": [
+      { "description": "要求と種類が違う応答（誤配送）", "expect": ["kind:mismatch"], "request": { "kind": "code" }, "input": { "kind": "openLink", "opened": true } },
+      { "description": "opened が無い", "expect": ["opened:required"], "request": { "kind": "openLink", "url": "https://auth.example.invalid/authorize" }, "input": { "kind": "openLink" } },
+      { "description": "code が空", "expect": ["code:type"], "request": { "kind": "code" }, "input": { "kind": "code", "code": "" } },
+      { "description": "code の応答に未知の欄", "expect": ["state:unknown_key"], "request": { "kind": "code" }, "input": { "kind": "code", "code": "synthetic-code", "state": "x" } },
+      { "description": "secret の必須の値が無い", "expect": ["values.passphrase:required"], "request": { "kind": "secret", "fields": [{ "key": "passphrase", "label": "Passphrase", "type": "string", "required": true, "secret": true }] }, "input": { "kind": "secret", "values": {} } },
+      { "description": "secret に要求していない値", "expect": ["values.other:unknown_key"], "request": { "kind": "secret", "fields": [{ "key": "passphrase", "label": "Passphrase", "type": "string", "required": true, "secret": true }] }, "input": { "kind": "secret", "values": { "passphrase": "synthetic-passphrase", "other": "x" } } },
+      { "description": "object でない", "expect": [":type"], "request": { "kind": "callback" }, "input": true }
+    ]
+  }
+}
