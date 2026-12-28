@@ -198,7 +198,7 @@ export const sonnet = defineModel((options) => ({
 | `ui/notifications/initialized` | 画面 → Host | 通知 | `{}` | 無し | 無し（送った直後に `kuroco_auth_status` を呼ぶ） |
 | `tools/call` | 画面 → Host | request | `{ name, arguments }`。`name` は上の表の tool 4 つ | `result._meta['kuroco/auth/view']` だけ | 失敗を表示する |
 | `ui/open-link` | 画面 → Host | request | `{ url }`。`openLink` の `url`、または `deviceCode` の `verificationUriComplete`（無ければ `verificationUri`） | 中身は読まない（成功したかだけ） | `openLink` は `opened: false` で応答する。`deviceCode` は何もしない |
-| `ui/notifications/tool-result` | Host → 画面 | 通知 | `{ _meta: { 'kuroco/auth/view': { agents, … } } }` | `agents` が有る時だけ一覧を描き直す | 形が合わない通知は無視する |
+| `ui/notifications/tool-result` | Host → 画面 | 通知 | `{ _meta: { 'kuroco/auth/view': { agents, … } } }` | `agents` が有る時だけ一覧を描き直す。ただし、開始の応答待ち・対話の画面・対話への応答や取消の応答待ちの間は、`agents` が有っても描き直さない（完了の表示・失敗の表示・一覧の表示の時は描き直す） | 形が合わない通知は無視する |
 
 - request への応答は、画面が送った `id` と同じ `id` の物だけを受ける。`error` を持つ応答は失敗として扱い、Host の error の文面は画面に出さない。
 - 画面は、`ev.source` が親 window でない message と、`jsonrpc` が `'2.0'` でない message を無視する。
