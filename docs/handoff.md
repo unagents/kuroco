@@ -774,3 +774,30 @@ Host 担当の回答（未実測・親は未確認）
 1. `check_messages` で sam-http の返信を読む。
 2. merge の許可が在れば、`gh pr view 31 --repo unagents/kuroco --json state,headRefOid,files` で head と差分（`docs/handoff.md` だけ）を確かめ、`gh pr merge 31 --merge --match-head-commit <head>` で統合し、Actions の新しい run が無い事と main が `cc5e1b7` のままである事を読む。
 3. 許可が無い間は merge しない。main・workflow・正式公開には触れない。
+
+## 2026-12-29 08:48 JST 追記（最新）: PR #31 を未 merge で Close、Development リンクは未補完（#24）
+
+対象 branch: `docs/24-close-handoff`（base develop `d93eac4`。PR #31 は未 merge のまま Close 済み）。worktree: `.git/kuroco-logs/fix24-doc-wt`。この節は 08:46 JST の追記より新しい。08:46 の追記の「判断待ち」2 件は、下の sam-http の判断で解消した。
+
+### 受けた判断（sam-http、2026-12-28T23:47Z）
+- PR #31 は引継ぎだけなので別 merge は不要。#24 の issue comment・既存記録が在れば未 merge で通常 Close する。不要枝の扱いは規約どおり。
+- Development リンクは、自分の既存の権限と対応する UI / API の範囲でだけ補完してよい。ユーザーへ作業を依頼しない。出来なければ未補完として報告する。
+- 親 #23 は OPEN のまま。正式公開は workflow の承認が未受領のため不可。
+
+### 実施した事
+- PR #31 を、理由の comment を付けて未 merge のまま Close した。
+- 枝 `docs/24-close-handoff` は削除していない。この引継ぎ（08:45 JST 以降の節）は develop には無く、この枝にだけ在る。
+
+### 確認できた事実
+- #24 には終了条件の照合の comment が在る（https://github.com/unagents/kuroco/issues/24#issuecomment-8168120179）。#24 は `CLOSED / COMPLETED`。
+- repo の文書（`docs/handoff.md` 以外の `AGENTS.md`・`CLAUDE.md`・`CONTRIBUTING.md`・`docs/*.md`）を「枝・branch・worktree・削除」で検索して、枝の削除の規約は見つからなかった。merge 済みの `feat/23-auth-contract`・`feat/24-auth-runtime`・`docs/24-auth-contract-busy` は remote に残っている。repo の `deleteBranchOnMerge` は false。
+- Development リンク: GraphQL の mutation 名を `link|closing|development|connect` で絞ると、`createLinkedBranch`・`deleteLinkedBranch` と Project 用の 4 件だけで、issue と PR を結ぶものは無かった。PR #28 は本文に `Closes #24` が在るが `closingIssuesReferences` は空（base は `develop`、既定枝は `main`）。#24 の `closedByPullRequestsReferences` は 0 件。
+
+### 未実施・未検証
+- Development リンクは未補完。Web の画面からの手動リンクは、この session に browser の操作手段が無いため試していない。
+- 08:45 JST の追記の「未実施・未検証」の他の項目は変わっていない。
+
+### 次に再開する手順
+1. `check_messages` で sam / sam-http の指示を読む。
+2. この引継ぎを develop へ載せる指示が来たら、`git log origin/develop..origin/docs/24-close-handoff -- docs/handoff.md` で追記の commit を確かめ、新しい PR にするか `gh pr reopen 31` で戻す。
+3. 親 #23 の合流・配布・後始末は親の担当。main・workflow・正式公開には触れない。
