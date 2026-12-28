@@ -358,3 +358,192 @@ Host 担当の回答（未実測・親は未確認）
 - sam-http へ終了時報告を agent-messenger の pull で送信済み。判断を求めた事は 3 点: (3) の `mcp-app-html.ts` 55 行目の修正を採るか、Host 側の `params.sandbox` の実値と実 origin の実測を誰が行うか、MCP Apps 公式仕様の照合を親が続けるか。返信は未受信。
 - 未実施・未検証と残作業は 23:20 の追記から変わらない。
 - 再開の手順: `check_messages` で返信を読み、23:20 の追記の「次に再開する手順」に従う。
+
+## 2026-12-28 23:35 JST 追記: 55 行目の最小修正を push し、新候補 candidates/cb73475 を供給（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #28、候補 branch `candidates/cb73475`（worktree `.git/kuroco-logs/cand-cb73475-wt`）。この追記は作業ツリーへの書き込みだけで、commit / push はしていない（commit すると PR #28 の head が候補の source とずれる）。
+
+### 経緯
+- sam-http の指示（2026-12-28T14:22Z 受信）: 対話中の agents 通知による画面の上書きは最小修正 GO。対照試験の後、同じ source SHA で新候補を別 branch に作り直し、digest を CG / Host へ通知する。`04cbd26` は変えない。`'*'` は根拠なしに変えない。#27 の追加変更は不要。
+
+### 実施内容と確認できた事実
+- commit `cb73475a446e13e1ae7afc47e1cff3c29f38d1c9`: `packages/runtime/src/mcp-app-html.ts`（`busy` の追加、+7 / -3）と `docs/handoff.md` の 23:21 の追記。`feat/24-auth-runtime` へ通常 push（`4bd2d42..cb73475`）。remote と PR #28 の head が `cb73475` である事を読み取りで確認した。
+- 試験（log で確認）: runtime 13/13（node、bun）、contract 75/75。
+- 対照試験（repo 外の合成 fixture。node:vm と最小 DOM。親が再実行）: 修正前の package は対話の画面が一覧の通知で置き換わり、修正後は変わらない。done 画面と cancel の応答待ちは、修正後も通知で一覧に描き直される。
+- 候補の pack: `cb73475` を worktree `.git/kuroco-logs/cand-cb73475-src-wt`（detached）に checkout し、`npm ci`、`npm run build`、`npm pack`。出力は `.git/kuroco-logs/cand-cb73475-out`。
+  - contract: sha256 `c41f42d376988e5899ae64d3f4bb1981018c369659ff561a3f293e0a58281226`、61104 bytes。`candidates/cac9c54` の tgz と `cmp` で一致。
+  - runtime: sha256 `31f14073b440f06ca72d431949a8a0f78dd4d9981f86dc3253cab414b72cb2ab`、56931 bytes。対照試験に使った仮 pack（`fix55-pre-out`）と `cmp` で一致。
+- 候補 branch `candidates/cb73475`: head `ec03859c86a6729c0c5818fca091e5c90e4c8d19`、親は `cb73475` の 1 つ、追加は `candidates/cb73475a446e13e1ae7afc47e1cff3c29f38d1c9/` の SOURCE / SHA256SUMS / tgz 2 つの 4 file。新規 branch として通常 push し、remote の SOURCE と SHA256SUMS を API で読み戻して一致を確認した。
+  - 最初のローカル commit `4391d05` は git が commit message の UTF-8 の警告を出したため、push の前に `--amend -F` で書き直した（`4391d05` は push していない）。
+- `candidates/cac9c54` は `04cbd26` のまま。Actions の実行数は push の前後とも 12、`candidates/` を head とする実行は 0 件。
+- 旧候補の source（`cac9c54`）から `cb73475` までの `packages/` の差は、`packages/runtime/src/mcp-app-html.ts` と `packages/runtime/test/auth.ts` の 2 file。
+
+### 変更ファイル
+- push 済み: `packages/runtime/src/mcp-app-html.ts`、`docs/handoff.md`（23:21 の追記まで）。
+- 未 commit: `docs/handoff.md`（この追記）。
+- git 管理外: `.git/kuroco-logs/cand-cb73475-*`（worktree 2 つ、出力、log、commit message の原稿）。
+
+### 未実施・未検証
+- 実ブラウザ・実 Host（Bantou / CodeGraph）では画面の挙動を確かめていない。対照試験は合成 fixture だけ。
+- `postMessage` の targetOrigin（`'*'`）と受信側の origin の検査は変えていない。sandbox の実値と実 origin は測っていない。
+- 版数は旧候補と同じ `0.1.0-rc.2` のまま。同じ版数で runtime の digest が違う候補が 2 つ在る。
+- `packages/runtime/test/auth.ts` に画面（HTML）の `busy` の試験は足していない。
+
+### 残作業・阻害要因
+- CG / Host への digest の通知と、sam-http への終了時報告（送信の結果は次の追記か終了報告に書く）。
+- sam の判断待ち: targetOrigin の扱い（Host の実測の後）、#27 → #28 の merge 順、保護 store の暗号化、試行の期限の公開の口。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / Host 担当の返信を読む。
+2. Host 側で候補を使う時は、`candidates/cb73475` の `candidates/cb73475a446e13e1ae7afc47e1cff3c29f38d1c9/` から tgz を取り、SHA256SUMS で照合する。
+3. `packages/*/src` をさらに変えた場合は、同じ手順で候補を別 branch に作り直す（既存の候補 branch は書き換えない）。
+4. この追記の commit / push は、次に `feat/24-auth-runtime` を変える時にまとめるか、sam の指示に従う。
+
+## 2026-12-28 23:36 JST 追記: 新候補の digest の通知と終了時報告を送信（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、候補 branch `candidates/cb73475`。この追記も作業ツリーへの書き込みだけで、commit / push はしていない。直前の追記の「残作業」のうち、通知と終了時報告はこの追記で送信済みに変わった。
+
+### 実施内容と確認できた事実
+- agent-messenger で次の 3 件を送信した（いずれも broker の応答は `Message sent`、delivery は pull）。
+  - Host 担当 `JAI280-TUI`（`21wegmiu`）: 新候補の branch、head、source、digest、旧候補との違い、未検証の範囲。
+  - CodeGraph 担当（`p33xs64h`）: 同じ内容。宛先は、旧候補を同じ id へ送った過去の記録で確かめた。
+  - `sam-http`（`p7e45uq8`）: 終了時報告（実施、変えていない事、未検証、判断待ち）。
+- 送信の後の `check_messages` は 2 回とも `No new messages`。
+
+### 未実施・未検証
+- 3 件とも、相手が開封したか・受領したかは確認できていない（返信なし）。
+- 直前の追記の「未実施・未検証」は変わらない（実ブラウザ・実 Host、targetOrigin、画面の `busy` の試験）。
+
+### 残作業・阻害要因
+- sam / sam-http の次の指示待ち: targetOrigin の扱い、#27 → #28 の merge 順、保護 store の暗号化、試行の期限の公開の口、`docs/handoff.md` の未 commit の追記（23:35 以降の 2 つ）を commit / push する時機。
+
+### 次に再開する手順
+1. `check_messages` で返信を読む。
+2. 指示が無い間は `feat/24-auth-runtime`（`cb73475`）と候補 branch を変えない。
+
+## 2026-12-28 23:40 JST 追記: PR #28 へ対照試験の証拠・未実証・子の結果をコメントで記録（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`、HEAD `cb73475`）、PR #28。この追記も作業ツリーへの書き込みだけで、commit / push はしていない（候補の source を変えないため）。
+
+### 経緯
+- sam-http の指示（2026-12-28T14:37Z 受信）: handoff は候補の source を不用意に変えない。PR #28 のコメントへ対照の証拠・未実証・子3 の結果（公式仕様の原文照合が未報告ならその事実）を記録する。repo 外の fixture は再現用の証跡として保全する。targetOrigin の変更は保留。#27 → #28 の順の親統合の準備まで。正式な merge / 配布は別。
+
+### 実施内容と確認できた事実
+- PR #28 へコメントを 1 件投稿した: ��原稿は `.git/kuroco-logs/pr28-comment-evidence.md`）。投稿の後、PR の head は `cb73475` のまま。
+- 対照試験の log 4 本（`ctl-parent-cand-repack-smoke-*`、`ctl-parent-fix55-smoke-*`）の PASS / FAIL を読み直した。`ctl-parent-before.log` など名前に package 名の無い 4 本は、起動時のエラーで終わった失敗分で証拠ではない。
+- 子2（公式仕様の原文照合）は報告済み。親が `.git/kuroco-logs/child-spec/` の原文と突き合わせ、`apps.mdx`・`message-transport.ts`・`spec.types.ts`・`app.ts` の引用は一致した。
+- 子2 が `csp-cors.md` から引いた 2 つの引用は原文に無かった。「targetOrigin `'*'` は必然」という子2 の結論は採っていない。原文で言えるのは「公式 SDK は `"*"` で送り `event.source` だけを検査する」まで。
+- 子3 は probe の設計だけで、実装・実行はしていない。
+
+### 変更ファイル
+- 未 commit: `docs/handoff.md`（23:35 以降の追記）。
+- git 管理外: `.git/kuroco-logs/pr28-comment-evidence.md`。
+
+### 未実施・未検証
+- 実ブラウザ・実 Host での挙動、sandbox の実値と実 origin の実測、probe の実装。
+- 子2 の取得元 commit の SHA、params の形の一致、仕様の本文の全文は親が確かめていない。
+- #27 → #28 の統合の準備（rebase や merge の試行）はしていない。
+
+### 残作業・阻害要因
+- Host 担当から sandbox / origin の実測が来たら、既存の境界（`ev.source` の検査、`'*'`）だけを確認する。
+- sam の判断待ち: targetOrigin の扱い、正式な merge / 配布、handoff の追記を commit する時機。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / Host 担当の返信を読む。
+2. 証跡（`.git/kuroco-logs/` の `cand-repack-smoke`、`fix55-smoke`、`child-spec`、`ctl-parent-*.log`、`*-out`）は消さない。
+3. 対照試験の再現: `EXPECT=before|after KUROCO_SMOKE_DIR=<smoke の場所> node <smoke の場所>/child-ctl/control.mjs`。
+
+## 2026-12-28 23:41 JST 追記: Host 担当への手順照会の回答と、#27 → #28 の統合準備の検査（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`、HEAD `cb73475`）、PR #27 / #28。この追記も作業ツリーへの書き込みだけで、commit / push はしていない。
+
+### Host 担当（JAI280-TUI、`21wegmiu`）への手順照会
+- 2026-12-28T14:22Z の sam-http の指示により、sandbox の実値と origin を既存の隔離された合成 fixture で測れるかを照会した（送信は成功）。
+- 回答（2026-12-28T14:26:50Z 受信。bantou #183、worktree `feature/183-mcp-apps-host` の source の読み取りだけで、実 browser での実測はしていないとの申告。kuroco 側では bantou の source を確かめていない）:
+  - Host は `params.sandbox` を渡していない（`packages/ui/api/mcp-app-host.ts:119`、params は html だけ）。proxy 側の既定 `"allow-scripts allow-same-origin allow-forms"` が使われる（`packages/ui/mcp-app/sandbox-proxy.html:38`）。外側 iframe は `sandbox="allow-scripts allow-same-origin"`（`McpAppPanel.vue:320`）。
+  - View の実 origin と `ev.origin` は未実測。「View は proxy と同じ origin になるはず」は Host 担当の推定。
+  - proxy は View からの message を `ev.source === inner.contentWindow` だけで判定し、`ev.origin` は見ない。Host からの message は `ev.origin !== hostOrigin` で落とす。proxy → View は `postMessage(d, "*")`。
+  - 1 点目（Host が送る sandbox の値）は既存の試験 `packages/ui/test/mcp-app-host.test.ts:117-129` に `ready[0].params.sandbox` の読み取りを足せば測れる（`bun --cwd=packages/ui test test/mcp-app-host.test.ts`）。分かるのは Host が送る値で、iframe に実際に付いた属性ではない。
+  - 2 点目（実 origin、`ev.origin`）は既存の物では測れない。実 browser が要る。Desktop では proxy が custom scheme（`mcpappsandbox://localhost/`、Windows は `http://mcpappsandbox.localhost/`）で配られるので、http の合成の結果が Desktop と同じとは限らない。Desktop の実 origin は Desktop の起動が要る（別承認）。
+  - 合成の HTML はまだ不要との事。
+  - 「targetOrigin の `'*'` を当面変えない判断と矛盾する事実は、source には見つかっていない」との申告。
+
+### #27 → #28 の統合準備（読み取りだけの検査。ref も作業ツリーも変えていない）
+- remote の head: develop `7fccc6f`、main `cc5e1b7`、`feat/23-auth-contract` `c95433a`（PR #27）、`feat/24-auth-runtime` `cb73475`（PR #28）。
+- PR #27 / #28 はどちらも base が develop、state は OPEN、GitHub の表示は mergeable `MERGEABLE`、mergeStateStatus `CLEAN`。
+- #27 と #28 はどちらも develop の先頭 `7fccc6f` を含む（develop から見て #27 は 2 commit、#28 は 12 commit 先）。#28 は #27 の head を含み、その上に 10 commit。
+- 旧形式の `git merge-tree <base> <A> <B>`（git 2.36.1。`--write-tree` は使えない）の出力で、develop ← #27、develop ← #28、#27 ← #28 のどの組も、競合の印（`+<<<<<<<`）と `changed in both` は 0 件。
+- 実際の merge / rebase の試行と、merge 後の tree での build / 試験はしていない。
+
+### 未実施・未検証
+- sandbox の実値（iframe に付いた属性）、View の実 origin、`ev.origin` の実測。probe の実装。
+- #27 を develop へ merge した後の #28 の状態（base の付け替えが要るか、候補の source の SHA が変わるか）は試していない。
+
+### 残作業・阻害要因
+- sam の判断待ち: 正式な merge / 配布、targetOrigin の扱い、実 browser / Desktop での実測の承認、handoff の追記を commit する時機。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / Host 担当の返信を読む。
+2. Host から実測が来たら、既存の境界（`ev.source` の検査、`'*'`）だけを確認する。
+3. merge の指示が来たら #27 → #28 の順。merge の方式で `cb73475` が変わる場合は、候補を別 branch に作り直す。
+
+## 2026-12-29 02:06 JST 追記: sam-http の状態照会（17:05Z）への回答。作業は停止・待機（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`、HEAD `cb73475`）、PR #27 / #28。この追記も作業ツリーへの書き込みだけで、commit / push はしていない。
+
+### 実施内容
+- sam-http の照会（2026-12-28T17:05Z 受信。PR #28 の実作業 / 停止の状態、未決事項、受領済みの指示で継続できるか、保全済みか。新規実装・配布・再開の依頼ではない）に、読み取りで状態を確かめて返信した（送信は成功）。変更したのはこの追記だけ。
+
+### 確認できた事実（読み取り）
+- PR #28: OPEN、head `cb73475`、MERGEABLE / CLEAN、コメント 1 件、review 0 件。PR #27: OPEN、head `c95433a`、MERGEABLE / CLEAN、コメント 0 件、review 0 件。
+- develop `7fccc6f`、main `cc5e1b7`、`candidates/cb73475` = `ec03859`、`candidates/cac9c54` = `04cbd26`。Actions の実行数は 12。
+- 受領済みの指示（14:22Z、14:37Z）への対応は終わっており、続けられる作業は無い。Host からの実測は届いていない。
+
+### 未実施・未検証
+- 前の追記（23:41 JST）から変わらない。実際の merge / rebase、merge 後の build / 試験、sandbox の実値・実 origin・`ev.origin` の実測、実ブラウザ・実 Host での画面の挙動。
+
+### 残作業・阻害要因（sam の判断待ち）
+- #27 → #28 の正式な merge と配布、targetOrigin（`'*'`）の扱い、実 browser / Desktop での実測の承認、この文書の未 commit の追記（23:35 JST 以降）を commit / push する時機、保護 store の暗号化、試行の期限の公開の口。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / Host 担当の返信を読む。
+2. 指示が無ければ何も変えない。Host から実測が来たら、既存の境界（`ev.source` の検査、`'*'`）だけを確認する。
+
+## 2026-12-29 02:06 JST 追記: 同じ照会の board 版（bb-5yql3k）へも回答。作業は停止・待機のまま（#24）
+
+対象と状態は直前の追記（02:06 JST）と同じ。この追記も作業ツリーへの書き込みだけで、commit / push はしていない。
+
+- bantou-board（`l5xjc8hf`）経由で、17:05Z の直接メッセージと同じ内容の照会（instructionId `bb-5yql3k`、「board に一度だけ回答」との指定）が届いた。指定の形式（`order: reply`）で board へ回答した（送信は成功）。内容は直接メッセージへの返信と同じ。
+- 直接メッセージへの返信は board の照会を読む前に送信済みだったので、同じ内容が sam-http と board の 2 か所へ届いている。
+- 回答の後の `check_messages` は新着なし。repo、remote、PR は変えていない。
+- 未実施・未検証、sam の判断待ち、次に再開する手順は 02:06 JST の追記から変わらない。
+
+## 2026-12-29 04:02 JST 追記: sam-http の判断回答（bb-n4wuj6）を記録。handoff の追記を commit / push（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #27 / #28。この追記と、23:35 JST 以降の未 commit だった追記を、`docs/handoff.md` だけの commit として `cb73475` の上に置く。push の結果はこの文書には書いていない（終了報告と board への回答に書く）。次に再開する時は remote の head を読み取りで確かめる。
+
+### sam-http の判断回答（2026-12-28T19:01Z 受信、bantou-board 経由、instructionId `bb-n4wuj6`）
+- merge / 配布: #27 → #28 の順で統合できる候補を保全する。実 Host / 契約の合流が未達なので、main と正式配布は保留。
+- postMessage: 信頼した origin / source で検証する。opaque origin が必須なら、既存の相関 / 送信元の検証で限定する。`'*'` の無条件の利用は不可。
+- handoff: `docs/handoff.md` の本人指示範囲の追記だけ、既存 branch へ commit / push してよい。既存の作業は温存する。
+- 保護 store の暗号化 / 試行の期限の公開 API の新設: 未合意なので追加しない。
+- 実 browser / Desktop: Host の隔離検証候補が成立した後に、既存の範囲で判断する。実秘密 / 本番 / Actions は禁止。
+- 今は別機能を実装しない。判断回答を記録してターンを終える。
+
+### 実施内容
+- 判断回答をこの文書に記録した。
+- `docs/handoff.md` だけを commit する（`packages/` は変えない）。PR #28 の head は `cb73475` から進むが、候補 `candidates/cb73475`（`ec03859`、source は `cb73475`）と `candidates/cac9c54`（`04cbd26`）は変えない。
+
+### 未実施・未検証
+- `'*'` の無条件の利用をやめる変更は実装していない（今は実装しないとの指示）。`packages/runtime/src/mcp-app-html.ts` は `window.parent.postMessage(msg, '*')` と `ev.source !== window.parent` の検査のまま。
+- sandbox の実値、View の実 origin、`ev.origin` の実測。実ブラウザ・実 Host での画面の挙動。
+- 実際の merge / rebase の試行と、merge 後の build / 試験。
+
+### 残作業・阻害要因
+- postMessage の検証の変更（`'*'` の無条件の利用をやめる）は、着手の指示と、Host の隔離検証候補での origin の実測が前提。
+- main への merge と正式配布は、実 Host / 契約の合流まで保留。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / board / Host 担当の返信を読む。
+2. `git ls-remote origin refs/heads/feat/24-auth-runtime` と PR #28 の head を読み、この追記の commit が push 済みかを確かめる。
+3. 指示が無ければ何も変えない。postMessage の変更の指示が来たら、origin の実測の結果（opaque かどうか）で方式を決め、`packages/*/src` を変えた時は候補を別 branch に作り直す（既存の候補 branch は書き換えない）。
