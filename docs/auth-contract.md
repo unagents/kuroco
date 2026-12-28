@@ -1,6 +1,6 @@
 # 認証の共通契約（#23 AUTH-K）
 
-状態: 契約候補（型・検査・合成 fixture）。runtime の実装（試行管理・保護 store・MCP App adapter・`AgentInfo.auth`）は #24。
+状態: 契約候補（型・検査・合成 fixture）は #23。runtime の実装（試行管理・保護 store・MCP App adapter・`AgentInfo.auth`）は #24 で、11 節に書く。どちらも合成 fixture での検証だけで、実 Host・実 OAuth・実 CLI では未検証。
 正本の型は `packages/contract/src/auth.ts`、fixture は `packages/contract/fixtures/auth/`、試験は `packages/contract/test/auth.ts`。
 
 ## 1. 前提（2026-12-28 の合意）
@@ -136,7 +136,72 @@ export const sonnet = defineModel((options) => ({
 
 ## 10. この契約候補で未確定・未検証の物
 
-- 保護 store の実体（保存先・権限・暗号化の要否）と、model instance へ読み取りを束縛する実装。
-- 試行の既定の期限。
-- MCP App adapter の tool / resource の名前と HTML。
+- 保護 store の暗号化の要否（#24 の実装は権限で守る平文の JSON。11.1）。
+- 試行の期限を利用側が設定する公開の口（#24 は既定値と試験用の上書きだけ。11.2）。
+- 共通 MCP App の HTML と実 Host の MCP Apps 実装との適合（11.3 の名前と HTML は #24 の候補で、実 Host では未実測）。
 - 実 OAuth・実 CLI・実 Host（Bantou / CodeGraph）での実測。ここの試験は合成 fixture だけ。
+
+## 11. runtime の実装（#24）
+
+実装は `packages/runtime/src/auth.ts`（試行・保護 store）、`packages/runtime/src/sdk.ts`（台帳・`AgentInfo.auth`・model instance への束縛）、`packages/runtime/src/mcp-app.ts` と `mcp-app-html.ts`（共通 MCP App adapter）。試験は `packages/runtime/test/auth.ts`。
+
+### 11.1 台帳と保護 store
+
+- `loadAgent` は配布 manifest の `auth` 宣言を台帳（`agents.json`）へ写すだけで、認証は始めない。戻り値は `Promise<void>` のまま。
+- `kuroco.agents[name].auth` は `schema`（台帳の宣言。Plugin を import せずに読める）/ `status()` / `authenticate(input, interaction)`。
+- 保護 store は `<baseDir>/.kuroco/auth/<agent>.json`。dir は 0700、file は 0600 で、一時 file へ書いてから rename で置き換える。暗号化はしていない。
+- 読み取りの時、他の利用者から読める権限の file・通常 file でない物は `auth_store_unavailable` にする（Windows では権限の検査をしない）。
+- 保存には配布元（source）を一緒に記録し、配布元が違う登録へは秘密を返さない。
+- Plugin の `store.set` / `clear` は試行の中に留め、試行が正常に終わった時だけ保護 store へ確定する。失敗・取消・期限では保護 store を変更しない。
+- `createAgent` は、生成する model instance ごとに、その agent（配置先・名前・配布元）の保護 store の読み取りだけを束縛する。
+
+### 11.2 試行
+
+- 試行は配置先 + agent ごとに同時に 1 つ。2 つ目は `auth_attempt_conflict`。
+- 既定の期限は 10 分（`auth_timeout`）。公開の設定項目は無く、試験用の上書き（`authTimeoutMs`）だけがある。
+- Host の `interaction.signal` の abort は `auth_cancelled`。終端の後に届いた対話の応答は捨てる。
+- Plugin・Host が投げた物のうち、認証の失敗コード以外は文面を引き継がず `auth_failed` に揃える。
+
+### 11.3 共通 MCP App adapter
+
+- 入口は subpath `@kuroco/runtime/mcp-app` の `createAuthMcpApp(kuroco, { supports? })`。`@kuroco/runtime` の実行時 export は `kuroco` だけのまま。
+- 独立した MCP server ではない。Host が自分の MCP server へ、返り値の `tools` / `resources` / `callTool` / `readResource` を載せる。Host の終了時は `close()` で進行中の試行を取り消す。
+- resource は `ui://kuroco/auth`（`text/html;profile=mcp-app`）の 1 枚だけ。画面は宣言（`AuthSchema`）と対話要求から組み立て、Plugin は HTML を出さない。
+
+| tool | 見える先 | 役割 |
+|---|---|---|
+| `kuroco_auth_status` | model・app | 宣言と状態の照会（秘密を返さない） |
+| `kuroco_auth_start` | app だけ | `agent` / `method` / `values` で試行を始める |
+| `kuroco_auth_respond` | app だけ | `attemptId` / `requestId` / `response` で今の対話要求へ答える |
+| `kuroco_auth_cancel` | app だけ | `attemptId` の試行を取り消す |
+
+- 結果は経路を 2 つに分ける。
+  - 通常応答（`content` / `structuredContent`）: model と ledger へ渡してよい物。agent 名、`state`（`interaction` / `done` / `failed` / `pending`）、対話の種類（`request.kind`）、状態（`status.state`）、失敗の `code` と分類だけ。
+    - `state` の意味: `interaction` は対話要求が出ていて応答待ち、`done` は終端（`status` を伴う）、`failed` は終端（`error` を伴う）、`pending` は試行が進行中で、対話要求も終端もまだ無い状態。
+    - 今の adapter では、`kuroco_auth_start` と `kuroco_auth_respond` は対話要求か終端が出るまで、`kuroco_auth_cancel` は終端まで待ってから返す。このため、この 3 つの tool の結果に `pending` は現れない。値は互換のため一覧に残している。
+    - 共通の画面（`ui://kuroco/auth`）は `done` と `interaction` だけを分けて描き、それ以外の `state` は失敗の表示にする。`pending` 専用の表示は無い。
+  - 表示用の値（`_meta['kuroco/auth/view']`、key は `AUTH_APP_HOST_VIEW_META_KEY`）: Host の画面にだけ渡す物。上に加えて `attemptId`、`requestId`、`request` の全体（認可 URL・device code）、`status` の全体（`detail` など）、失敗の文面、宣言（`schema`）。画面はここだけを読む。
+- Host は `_meta` を model と ledger へ渡さない。`authAppModelResult(result)` が `_meta` を落とした結果を、`authAppHostView(result)` が表示用の値を返す。
+- tool の引数を ledger へ記録する時は `authAppLedgerArguments(name, args)` を通す。`values` と `response` の中身を落とし、識別子と対話の種類だけを残す。
+- 秘密の入力は app 専用の tool の引数でだけ受け、どちらの経路の結果へも返さない。
+- 応答は、その試行（`attemptId`）のその要求（`requestId`）にだけ届ける。合わない応答・終端の後の応答と取消は `auth_interaction_invalid`。
+- 失敗の時、通常応答は code と分類だけで、文面は表示用の値の `error.message` へだけ載せる。
+- `supports` に無い種類の対話を Plugin が求めたら、その試行は `auth_interaction_unsupported` で終わる。
+
+#### 画面が Host へ求める method と通知
+
+共通の画面（`ui://kuroco/auth`）は、親 window（Host）と `postMessage` の JSON-RPC 2.0 でやり取りする。画面が実際に使うのは次の物だけ（`packages/runtime/src/mcp-app-html.ts`）。Host はこれらを受けられる必要がある。
+
+| method / 通知 | 向き | 種別 | params | 画面が読む結果 | error の時の画面 |
+|---|---|---|---|---|---|
+| `ui/initialize` | 画面 → Host | request | `{ protocolVersion: '2026-01-26', appInfo: { name: 'kuroco-auth', version: '1' }, appCapabilities: {} }` | 中身は読まない（成功したかだけ） | 失敗を表示する。`ui/notifications/initialized` は送らない（「戻る」を押すと `kuroco_auth_status` を呼ぶ） |
+| `ui/notifications/initialized` | 画面 → Host | 通知 | `{}` | 無し | 無し（送った直後に `kuroco_auth_status` を呼ぶ） |
+| `tools/call` | 画面 → Host | request | `{ name, arguments }`。`name` は上の表の tool 4 つ | `result._meta['kuroco/auth/view']` だけ | 失敗を表示する |
+| `ui/open-link` | 画面 → Host | request | `{ url }`。`openLink` の `url`、または `deviceCode` の `verificationUriComplete`（無ければ `verificationUri`） | 中身は読まない（成功したかだけ） | `openLink` は `opened: false` で応答する。`deviceCode` は何もしない |
+| `ui/notifications/tool-result` | Host → 画面 | 通知 | `{ _meta: { 'kuroco/auth/view': { agents, … } } }` | `agents` が有る時だけ一覧を描き直す | 形が合わない通知は無視する |
+
+- request への応答は、画面が送った `id` と同じ `id` の物だけを受ける。`error` を持つ応答は失敗として扱い、Host の error の文面は画面に出さない。
+- 画面は、`ev.source` が親 window でない message と、`jsonrpc` が `'2.0'` でない message を無視する。
+- 応答が来ない時の期限は画面側に無い（待ち続ける）。
+- `postMessage` の送り先と受信元（sam-http の判断 `bb-n4wuj6`: `'*'` の無条件の利用は不可）: 画面は親の origin を `location.ancestorOrigins[0]` から読む。取れた時（値が在り `'null'` でない）は、送り先をその origin に限り、`ev.origin` がその origin でない message を無視する。入れ子（Host → Sandbox proxy → 画面）の時は先頭（直近の親）を使う。取れない時（`ancestorOrigins` の無い環境、値が空、値が `'null'`（親が opaque origin、または iframe の `referrerpolicy` で伏せられた時）、読み取りが例外になる時）だけ `'*'` で送る。その時の受信は、通知も応答も `ev.source` が親 window である物に限り、応答はさらに画面が送った `id` と同じ物に限る。
+- iframe の載せ方（sandbox の実値、View の実 origin）は、この節では定めていない（10 節の未確定に準じる。実 Host / 実ブラウザでの実測は未実施）。

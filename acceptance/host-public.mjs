@@ -58,7 +58,7 @@ await step('public: @kuroco/runtime の実行時 export は kuroco だけで、�
   return { ok: same(keys, ['kuroco']) && !('createKuroco' in runtimeEntry), detail: keys }
 })
 
-await step('public: @kuroco/contract の実行時 export は公開の 4 つだけ', () => {
+await step('public: @kuroco/contract の実行時 export は公開として列挙した物だけ', () => {
   const keys = Object.keys(contractEntry).sort()
   return { ok: same(keys, [...pub.contractExports].sort()), detail: keys }
 })

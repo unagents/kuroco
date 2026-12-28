@@ -1,7 +1,7 @@
 {
   "name": "@kuroco/runtime",
   "private": true,
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -10,16 +10,21 @@
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js",
       "default": "./dist/src/index.js"
+    },
+    "./mcp-app": {
+      "types": "./dist/src/mcp-app.d.ts",
+      "import": "./dist/src/mcp-app.js",
+      "default": "./dist/src/mcp-app.js"
     }
   },
   "files": ["dist/src", "README.md"],
   "dependencies": {
-    "@kuroco/contract": "0.1.0-rc.2"
+    "@kuroco/contract": "0.1.0"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "build": "tsc -p tsconfig.json",
-    "test:node": "npm run build && node dist/test/run.js && node dist/test/sdk.js",
-    "test:bun": "npm run build && bun dist/test/run.js && bun dist/test/sdk.js"
+    "test:node": "npm run build && node dist/test/run.js && node dist/test/sdk.js && node dist/test/auth.js",
+    "test:bun": "npm run build && bun dist/test/run.js && bun dist/test/sdk.js && bun dist/test/auth.js"
   }
 }
