@@ -1,0 +1,67 @@
+# 開発引継ぎメモ
+
+作業を終了・中断するたびに、最新の状況をここへ追記する。古い記録は消さず、日付の見出しで新旧を分ける。
+
+## 2026-12-28 認証の共通契約（#23）と runtime・共通 MCP App adapter（#24）
+
+依頼元: agent-messenger の sam（2026-12-28T12:04Z の指示）。対象 repo は `unagents/kuroco`。
+
+### 状態（この記録の時点）
+
+| issue | branch | worktree | PR | 状態 |
+|---|---|---|---|---|
+| #23 | `feat/23-auth-contract` | `.git/kuroco-logs/auth23-wt` | #27（base `develop`、head `c95433a`） | OPEN。未 merge |
+| #24 | `feat/24-auth-runtime` | `.git/kuroco-logs/auth24-wt` | #28（base `develop`、コードの head `6bc0b15`。この文書の commit がその後に 1 つ乗る） | OPEN。未 merge |
+
+- #24 の branch は #23 の branch の上に積んである。#27 が merge されるまで、#28 の差分には #23 の commit（`0219508`、`c95433a`）が含まれる。
+- レビューは受けていない。merge はしていない。
+
+### 実施内容
+
+- #23: `@kuroco/contract` に認証の型・検査・合成 fixture と `docs/auth-contract.md` を追加。保護 store の読み取りを model instance ごとの束縛にした。
+- #24:
+  - `kuroco.agents[name].auth`（`schema` / `status()` / `authenticate(input, interaction)`）を `AgentInfo` へ追加。
+  - `loadAgent` は `auth` 宣言を台帳へ写すだけで、認証を始めない（`Promise<void>` のまま）。
+  - 保護 store `<baseDir>/.kuroco/auth/<agent>.json`（dir 0700・file 0600、暗号化なし）。
+  - 試行は配置先 + agent ごとに同時に 1 つ、既定の期限 10 分。
+  - 共通 MCP App adapter: subpath `@kuroco/runtime/mcp-app` の `createAuthMcpApp`。独立した MCP server ではない。tool は `kuroco_auth_status` / `kuroco_auth_start` / `kuroco_auth_respond` / `kuroco_auth_cancel`、resource は `ui://kuroco/auth`。
+  - `@kuroco/runtime` の実行時 export は `kuroco` だけのまま（最初に `index.ts` へ足した export は、公開入口の試験に抵触したので戻し、subpath にした）。
+  - 受入の `@kuroco/contract` 公開 export の期待を、#23 で足した認証の export を含む 13 個へ更新（`acceptance/host-public.mjs`、`acceptance/public-asset.mjs`）。更新前は、この検査が #23 の変更で落ちていた。
+  - `docs/auth-contract.md` の 11 節に実装を記載。
+
+### 変更ファイル（#24、commit `6bc0b15`）
+
+`acceptance/host-public.mjs`、`acceptance/public-asset.mjs`、`docs/auth-contract.md`、`packages/runtime/package.json`、`packages/runtime/src/auth.ts`（新規）、`packages/runtime/src/mcp-app.ts`（新規）、`packages/runtime/src/mcp-app-html.ts`（新規）、`packages/runtime/src/sdk.ts`、`packages/runtime/test/auth.ts`（新規）。
+
+### 検証（ローカル、`auth24-wt`、2026-12-28）
+
+実施して通った物（commit 前の作業ツリーで実行。その後の変更は `docs/auth-contract.md` とこの文書だけで、commit 後の再実行はしていない）:
+
+- `npm run typecheck`: exit 0
+- `npm run test:node` / `npm run test:bun`: exit 0（認証の runtime 試験 10/10）
+- `npm run acceptance`: PASS（node 50/50、public-node 12/12、bun-standalone 50/50、public-bun-standalone 12/12）
+- `npm run acceptance:mutation`: PASS
+- subpath `@kuroco/runtime/mcp-app` の import
+- commit 差分の秘密の簡易検査（`sk-` / `ghp_` / PRIVATE KEY の pattern）: 0 件
+
+未実施・未検証:
+
+- 実 Host（Bantou / CodeGraph）・実 OAuth・実 CLI での実測。試験は合成 fixture だけ。
+- 共通 MCP App の HTML（`mcp-app-html.ts`）を実 Host の MCP Apps 実装で表示する確認。HTML は自動試験でも画面として動かしていない。
+- runtime 側の試験（`packages/runtime/test/auth.ts`）に CLI spawn 型の fixture は無い（spawn を使う fixture は contract 側の試験だけ）。
+- Windows での保護 store（権限の検査をしない実装）。
+- GitHub Actions は使っていない（指示どおり）。
+
+### 残作業・阻害要因
+
+- #27 → #28 の順でレビューと merge（判断は依頼元）。
+- Bantou / CodeGraph 側での受入（固定 SHA と型を sam 経由で報告する）。
+- 未確定の項目は `docs/auth-contract.md` の 10 節（保護 store の暗号化の要否、試行の期限を設定する公開の口、実 Host との適合）。
+- この引継ぎ文書は `feat/24-auth-runtime` にだけある。`develop` へは #28 の merge で入る。
+
+### 再開の手順
+
+1. `cd .git/kuroco-logs/auth24-wt`（branch `feat/24-auth-runtime`）。`git status` と `gh pr view 28 --repo unagents/kuroco` で状態を確認する。
+2. レビューの指摘があれば、この worktree で直し、`npm run typecheck && npm run test:node && npm run test:bun && npm run acceptance && npm run acceptance:mutation` を通してから push する。
+3. #27 が先に merge されたら、`feat/24-auth-runtime` を `develop` へ rebase し、同じ検査を回す。
+4. agent-messenger の未読（sam）を確認する。
