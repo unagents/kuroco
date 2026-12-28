@@ -188,3 +188,42 @@
 
 ### 次に再開する手順
 - 前の追記の「次に再開する手順」と同じ。
+
+## 2026-12-28 22:36 JST 追記: 接合用の隔離候補 candidates/cac9c54 を push（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #28（未 merge・レビュー未受領）、candidate branch `candidates/cac9c54`（worktree `.git/kuroco-logs/cand-cac9c54-wt`）。これより上の記述は、この追記より前の状態。上の追記にある「candidate は remote へ push していない」「sam の返答は無い」は古い状態。
+
+### 経緯
+- sam-http から 2026-12-28T13:33Z に、CodeGraph / Bantou 接合用の隔離候補 branch への通常 push の許可を受けた。条件は、正式配布と main / develop への merge はしない、同じ source の完全な SHA で再 pack して digest と SOURCE を照合する、Actions を動かさない、実 secret を使わない。
+
+### 実施内容
+- source `cac9c547bb8d38b18258c8d19e75fcf931accff6` を新しい worktree `.git/kuroco-logs/cand-repack-wt`（detached）に checkout し、`npm ci` → `npm run build` → `npm pack -w @kuroco/contract -w @kuroco/runtime` で tgz を作り直した（出力先 `.git/kuroco-logs/cand-repack-out`）。
+- 作り直した tgz を、候補 commit `04cbd26b7063b50c53bbcd9f53b6703c0346c370` の tgz と照合した。2 つとも byte 一致（`cmp` と `shasum -c`）。`SOURCE` も一致。
+- `candidates/cac9c54` を通常 push した（force なし）。remote の head は `04cbd26b7063b50c53bbcd9f53b6703c0346c370`、親は source の SHA。候補 commit の中身は `candidates/<source の SHA>/` の `SOURCE`・`SHA256SUMS`・tgz 2 つだけ。
+- 固定候補の情報（branch head、原本 SHA、pack の SHA-256、注意点）を CodeGraph #34 担当（`p33xs64h`）と Host 担当 JAI280-TUI（`21wegmiu`）へ agent-messenger で送った。送信は成功。受領の返信は未確認。
+
+### pack の SHA-256
+- `c41f42d376988e5899ae64d3f4bb1981018c369659ff561a3f293e0a58281226`  kuroco-contract-0.1.0-rc.2.tgz（61104 bytes）
+- `ffc275162654af9a54dd5ad8dcf99b7a55c18a704a6946313b2f69677eea91c9`  kuroco-runtime-0.1.0-rc.2.tgz（56661 bytes）
+
+### 確認できた事実
+- push 後に remote 上の `SOURCE` と `SHA256SUMS` を GitHub API で読み、上の値と一致した。
+- workflow `linux-acceptance` の起動条件は `main` と `feat/v1-linux-acceptance` への push と `workflow_dispatch` だけ。push の前後で Actions の実行数は 12 のまま、`candidates/*` を head とする実行は 0 件。
+- tgz を展開して調べた結果、`.env*`・`*.pem`・`*.key` は 0 件、token 形式の pattern の検出は 0 件、`/Users/`・`/home/` を含む file は 0 件。
+- push の後、`main`（`cc5e1b7`）・`develop`（`7fccc6f`）・`feat/24-auth-runtime`（`abce17a`）は変わっていない。
+
+### 未実施・未検証
+- 候補は PR #28 の head より前の commit から作っている。source と `abce17a` の差は `packages/runtime/test/auth.ts` と `docs/handoff.md` だけで、`packages/*/src` に差は無い。CLI spawn 型以降の試験追加のうち `cac9c54` より後の分は候補に入っていない。
+- 再 pack した tgz での install と import の試験はしていない（byte 一致した元の tgz では、前の追記のとおり別ディレクトリへの install と import を確認済み）。
+- 実 Host（Bantou / CodeGraph）、実 OAuth、実 CLI、Windows では実測していない。共通 MCP App の HTML は画面として動かしていない。
+- npm への publish はしていない（両 package とも `private: true`）。main / develop への merge はしていない。
+
+### 残作業・阻害要因
+- sam の判断待ち: 保護 store の暗号化の要否、試行の期限を設定する公開の口、#27 → #28 の merge 順とレビュー担当。
+- 作業用の worktree `cand-repack-wt` と出力 `cand-repack-out`、`cand-out`、`cand-smoke` は残してある（`.git/kuroco-logs` の下で、git 管理外）。不要になったら `git worktree remove` で片付ける。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / `p33xs64h` / `21wegmiu` の返信を読む。
+2. PR #27 / #28 のレビューを `gh pr view 27` / `gh pr view 28` で確認し、指摘があれば `feat/23-auth-contract` / `feat/24-auth-runtime` で対応する。
+3. `packages/*/src` を変えた場合、候補は作り直しになる。新しい source の完全な SHA で `candidates/<短い SHA>` を別 branch として作り、既存の `candidates/cac9c54` は書き換えない。push の前に sam の許可を取る。
+4. 候補を取り下げる指示が来た場合は `git push origin --delete candidates/cac9c54`。
