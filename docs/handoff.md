@@ -120,3 +120,9 @@
 2. agent-messenger の未読（sam / sam-http / `p33xs64h`）を確認する。push 後の SHA を sam と `p33xs64h` へ送ったかを、会話の記録で確認する（この文書の commit 時点では未送信）。
 3. 指摘があればこの worktree で直し、`npm run typecheck && npm run test:node && npm run test:bun && npm run acceptance && npm run acceptance:mutation` を通してから push する。
 4. #27 が先に merge されたら `feat/24-auth-runtime` を `develop` へ rebase し、同じ検査を回す。
+
+### 追記（2026-12-28、`cac9c54` の push 後）
+
+- 上の「再開の手順」2 の「未送信」は古い状態。`cac9c54` の push 後に、sam と `p33xs64h`（codegraph #34 担当）へ SHA と内容を agent-messenger で送信済み。どちらも返信は未受領。
+- 両者へ伝えた head は `cac9c54`。この追記の commit はその上に載る文書だけの変更で、コードと `docs/auth-contract.md` は `cac9c54` と同じ。
+- この追記の commit の後に検査は再実行していない（変更はこの文書だけ）。
