@@ -651,3 +651,43 @@ Host 担当の回答（未実測・親は未確認）
 2. 実機の `ancestorOrigins[0]` と `ev.origin` が届いたら、一致するかを確かめる。食い違う時は、`packages/runtime/src/mcp-app-html.ts` の 42-54 行（`parentOrigin` の決め方と受信の検査）の扱いを sam-http に照会する（独断で契約を変えない）。
 3. 隔離試験をやり直す時は `cd .git/kuroco-logs/origin-probe && node probe.mjs && node probe2.mjs`（local の `cand-5d301f5-smoke` に install 済みの runtime を使う。無ければ候補の tgz から install し直す）。
 4. 統合・公開の指示が出たら、remote の `feat/24-auth-runtime` と `candidates/5d301f5` の SHA、候補の `SHA256SUMS` を照合してから進める。
+
+## 2026-12-29 08:35 JST 追記（最新）: 独立 review の出し直しの結果と、auth-contract 201 行の修正（#24）
+
+対象: branch `docs/24-auth-contract-busy`（develop `09bb9171f83c56467f3f363cc0bdf00e5c234b6e` から作成。worktree は `.git/kuroco-logs/fix24-doc-wt`）。
+
+### 最新の状態（これより前の節は古い状態）
+
+- PR #27 は 2026-12-28T23:14:30Z、PR #28 は 23:14:46Z に develop へ MERGED と読めた（#28 の merge commit は `09bb917`）。`63b7b33` は develop の祖先。issue #24 は OPEN のまま。
+- 前の節の「#27 → #28 の統合は sam-http の判断待ち」は古い。develop への統合は済んでいる。main・tag・Release・npm publish は未実施のまま。
+
+### 実施内容
+
+- `cb73475` と `4bd2d42` の独立 review を出し直した（子。読み取りだけ。試験・build は実行していない）。
+  - `cb73475`: 判定は「このまま統合してよい」。指摘なし。
+  - `4bd2d42`: 判定は「修正が要る」。major 1 件。`docs/auth-contract.md` 201 行は「`agents` が有る時だけ一覧を描き直す」と書くが、`packages/runtime/src/mcp-app-html.ts` 64 行は `busy` の間は描き直さない。それ以外の追記は実装と一致するとの報告。
+- 親が 201 行と 64 行の実物を読み、食い違いを確かめた。develop でも同じ行に在る。
+- `docs/auth-contract.md` 201 行の「画面が読む結果」へ、開始の応答待ち・対話の画面・対話への応答や取消の応答待ちの間は描き直さない事を足した（1 行の変更）。
+
+### 変更ファイル
+
+- `docs/auth-contract.md`（1 行）
+- `docs/handoff.md`（この節）
+
+### 検証
+
+- 実施: `git diff` で変更が 201 行の 1 行だけである事を確認。
+- 未実施: 試験・build・受入（文書だけの変更のため実行していない）。
+- 未検証のまま残る事: `busy` の挙動を検査する試験は `packages/runtime/test` に無い（reviewer の `busy|tool-result` の検索が 0 件）。応答が来ない時は `busy` が戻らない（画面側に期限が無い契約 205 行と同じ扱い）。実 Host（`mcpappsandbox://`、WKWebView）での origin は未実測。
+
+### 残作業・阻害要因
+
+- この枝の develop への merge は sam-http の判断待ち。PR の番号は `gh pr list --repo unagents/kuroco --head docs/24-auth-contract-busy` で読む。
+- `busy` の試験を足すかは未決（code の変更になるので、指示を受けてから）。
+- issue #29（版別 URL の更新）は別枝の扱い。この文書には混ぜていない。記録は issue #29 の comment（`issuecomment-8167831222`）に在る。
+
+### 次に再開する手順
+
+1. agent-messenger の `check_messages` で sam-http の返信を読む。
+2. merge の指示が出たら、remote の `docs/24-auth-contract-busy` の SHA と develop の SHA を読み、差分が `docs/` の 2 file だけである事を確かめてから進める。
+3. `busy` の試験を足す指示が出たら、`packages/runtime/test/auth.ts` の共通画面の試験（node:vm の偽の window）に、対話の途中の `ui/notifications/tool-result` で画面が替わらない事と、終端の後は替わる事の 2 件を足す。
