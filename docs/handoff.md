@@ -547,3 +547,53 @@ Host 担当の回答（未実測・親は未確認）
 1. agent-messenger の `check_messages` で sam / sam-http / board / Host 担当の返信を読む。
 2. `git ls-remote origin refs/heads/feat/24-auth-runtime` と PR #28 の head を読み、この追記の commit が push 済みかを確かめる。
 3. 指示が無ければ何も変えない。postMessage の変更の指示が来たら、origin の実測の結果（opaque かどうか）で方式を決め、`packages/*/src` を変えた時は候補を別 branch に作り直す（既存の候補 branch は書き換えない）。
+
+## 2026-12-29 07:54 JST 追記: postMessage の修正・版数 0.1.0・候補 candidates/5d301f5 の push（#24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、候補 branch `candidates/5d301f5`（worktree `.git/kuroco-logs/cand-5d301f5-wt`）、PR #27 / #28。この追記は `docs/handoff.md` だけの commit として `5d301f5` の上に置く。この commit の push の結果はこの文書には書いていない（終了報告と sam-http への報告に書く）。直前の追記（04:02 JST）の「`'*'` の無条件の利用をやめる変更は実装していない」は古い状態で、下の通り実装済みに変わった。
+
+### 受けた指示
+- sam-http の判断（2026-12-28T22:36Z 受信、直接メッセージ）: (1) 0.1.0 を採用し、ローカルの正式候補を既存の `candidates/<source SHA>/`（tgz・`SHA256SUMS`・`SOURCE`）の形で準備する。既存の公開範囲を維持し、npm publish はしない。秘密 / SDK は同梱しない。(2) main への push で Actions が起動する前提は重大な阻害。workflow の設定変更、main への merge / push / tag、skip ci による回避は行わない。#26 は既存の代替の非 Actions 手順と必要な正規権限の読み取り確認だけ。`feat/24-auth-runtime` の postMessage の修正・必要最小の試験 / 独立 review は止めずに先行する。#27 / #28 の安全な統合候補を固定し、下流へ同じ SHA の候補を早期に共有し、正式公開に必要な残りの権限条件を明記する。
+- jai-203-sam-3（Bantou #143 AUTH-B の親の担当、22:37Z 受信）: `agents[name].auth.schema / status / authenticate` の契約として #143 が固定すべき SHA と branch の照会。
+
+### 実施内容
+- `e34f959` fix(runtime): 認証画面（`packages/runtime/src/mcp-app-html.ts`）は親の origin を `location.ancestorOrigins[0]` から読み、取れた時（値が在り `'null'` でない）は `postMessage` の送り先と受信元（`ev.origin`）をその origin に限る。取れない時だけ `'*'` で送り、受信は `ev.source` が親 window である物に限る（応答はさらに `id` の相関）。公開 API・設定は増やしていない。試験 1 件（`packages/runtime/test/auth.ts` の `runView`）と `docs/auth-contract.md` の記述を追加。
+- `17c2f43` test(runtime): 独立 review の minor 2 件を反映。入れ子（`['https://proxy.example', 'https://host.example']`）の時に先頭（直近の親）を使う事の試験と、`docs/auth-contract.md` 206 行の `'*'` に落ちる条件・通知の受信の記述の補足。
+- `5d301f5` chore(release): `package.json`・`package-lock.json`・`packages/contract/package.json`・`packages/runtime/package.json` の版数を `0.1.0-rc.2` から `0.1.0` にした。
+- 候補 `candidates/5d301f5`（commit `e456386d4da72212a778899b9b34d73c6aa7b47e`、親は `5d301f5d1edcb1e4dbdedf52ce9005da218e20c7`）: `candidates/5d301f5d1edcb1e4dbdedf52ce9005da218e20c7/` に `SOURCE`・`SHA256SUMS`・`kuroco-contract-0.1.0.tgz`・`kuroco-runtime-0.1.0.tgz`。pack は source を別の worktree（`.git/kuroco-logs/cand-5d301f5-src`）に checkout し、`npm ci` → `npm run build` → `npm pack` で作った。最初の候補 commit（`a307248`）は message が UTF-8 として不正だったので、push の前に message を file から入れ直して amend した（tree は不変）。
+- push（通常 push、force なし）: `feat/24-auth-runtime` を `7ad1ba1` → `5d301f5`（fast-forward）、`candidates/5d301f5` を新規に `e456386`。
+- jai-203-sam-3 へ返信（22:41Z 頃、送信は成功）: 契約の固定先は branch `feat/23-auth-contract`、SHA `c95433a3e1e52b7366859b15a72dbe4fbd66514a`（PR #27 の head）。runtime の SHA と 0.1.0 の候補の SHA は別途伝えると書いた。
+
+### 確認できた事実
+- 独立 review（履歴を共有しないサブエージェント、読み取りだけ、対象は `e34f959`）: 判定は「このまま統合してよい」、指摘は minor 2 件（上の `17c2f43` で反映）。reviewer は実ブラウザ・試験・build を実行していない。`17c2f43` と `5d301f5` は独立 review を受けていない。
+- `e34f959`（darwin arm64、node v24.16.0、bun 1.3.13）: typecheck exit 0、`test:node` / `test:bun` exit 0（107/107、22/22、75/75、109/109（1 skipped）、v2 24/24、30/30、14/14）、`npm run acceptance` exit 0（PASS）。
+- `17c2f43` を作る時: `@kuroco/runtime` の `test:node` / `test:bun` exit 0。
+- `5d301f5`（clean な作業ツリー）: `npm run acceptance` exit 0、`artifacts/acceptance-result.json` は `ok: true`、`sourceSha` = `5d301f5…`、`workingTreeDirty: false`、node 50/50、public-node 12/12、bun-standalone 50/50、public-bun-standalone 12/12。`npm run acceptance:mutation` は `mutation result: PASS`。typecheck と `test:node` / `test:bun` は、同じ内容の commit 前の作業ツリーで exit 0。
+- 候補の digest: contract sha256 = `ad0cb59a0f721d81867cff2b3eabc3ee1bdb33aafe7bfb5c51c3f0ee26c4cb56`、runtime sha256 = `359c7e54345d27e8011cb87f1ab716112c6524b6f392d848e9619b5f7701a678`。別 worktree で作り直した pack と受入が作った tgz は 2 つとも一致。push 後に remote の `origin/candidates/5d301f5` から読んだ `SOURCE`・`SHA256SUMS`・tgz の digest も一致。
+- tgz の中身の検査: `.env*` / `*.pem` / `*.key`、token 形式の文字列、`/Users/` ・ `/home/` の path、`node_modules` はどれも 0 件。
+- 別ディレクトリ（`.git/kuroco-logs/cand-5d301f5-smoke`）への `npm install --offline` と `@kuroco/runtime` / `@kuroco/contract` の import は exit 0。
+- push の後（2026-12-28T22:53Z 頃の読み取り）: main `cc5e1b7`、develop `7fccc6f`、`feat/23-auth-contract` `c95433a` は不変。tag は無い。Actions の run 一覧の先頭 3 件は push の前後で同じ（最新は 2026-12-22 の `50967921564`）で、この push による起動は見えなかった。PR #27（head `c95433a`）と PR #28（head `5d301f5`）は OPEN、base は develop、MERGEABLE / CLEAN。
+- #26 の読み取り確認: issue は OPEN、コメント 0 件。自分の token の権限は admin / maintain / push。main に branch 保護は無い（API は 404 `Branch not protected`）。workflow の起動条件は grep で `feat/v1-linux-acceptance` と `main` への push、手動実行と読めた。
+
+### 変更ファイル
+- `feat/24-auth-runtime`: `packages/runtime/src/mcp-app-html.ts`、`packages/runtime/test/auth.ts`、`docs/auth-contract.md`、`package.json`、`package-lock.json`、`packages/contract/package.json`、`packages/runtime/package.json`、`docs/handoff.md`（この追記）。
+- `candidates/5d301f5`: `candidates/5d301f5d1edcb1e4dbdedf52ce9005da218e20c7/` の 4 file。
+- 既存の候補 branch（`candidates/cb73475`、`candidates/cac9c54` など）は変えていない。
+
+### 未実施・未検証
+- 実 Host・実ブラウザ・実 OAuth・Windows・Linux での実測。sandbox の実値、View の実 origin、`ev.origin` と `ancestorOrigins` の実測（試験は node:vm の偽の window の上だけ）。
+- 実 Host の Sandbox proxy が proxy window 自身から再 `postMessage` するかどうか、親の遷移の後の `ancestorOrigins` の挙動（reviewer の推測に留まる）。
+- #27 → #28 の実際の merge / rebase と、merge 後の build / 試験。
+- npm publish、tag、Release、main / develop への merge（していない）。
+- #26 の実装（代替の非 Actions 経路の整備、workflow の停止）はしていない。
+
+### 残作業・阻害要因
+- 正式公開に必要な残りの条件: (a) main への push は現行の workflow で Actions を起動するので、#26（Actions の廃止）の合意と実施が先。workflow の設定変更・skip ci での回避は禁止されている。(b) #27 → #28 を develop / main へ merge する承認。merge の方式で source の SHA が変わる場合は、候補を別 branch に作り直す。(c) npm への publish の承認と、`@kuroco` scope へ publish できる npm の権限（この環境で持っているかは確かめていない）。(d) tag / Release の承認。(e) 実 Host / 契約の合流（Bantou #143）と、実ブラウザでの origin の実測。
+- この追記の commit で PR #28 の head は候補の source（`5d301f5`）から文書 1 commit 分だけ進む。`packages/` は変えないので候補は作り直さない。
+- 保護 store の暗号化、試行の期限の公開 API は未合意のまま（追加していない）。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http / board / jai-203-sam-3 / Host 担当の返信を読む。
+2. `git ls-remote origin refs/heads/feat/24-auth-runtime refs/heads/candidates/5d301f5` と PR #28 の head を読み、この追記の commit が push 済みか、候補が `e456386` のままかを確かめる。
+3. sam-http と jai-203-sam-3 へ、runtime の source SHA（`5d301f5`）と候補（`candidates/5d301f5` = `e456386`、digest 2 つ）を伝えたかを、送信の記録で確かめる。未送信なら送る。
+4. 指示が無ければ何も変えない。`packages/*/src` を変えた時は、新しい source SHA で候補を別 branch に作り直す（既存の候補 branch は書き換えない）。
