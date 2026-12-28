@@ -718,3 +718,34 @@ Host 担当の回答（未実測・親は未確認）
 2. 統合後、`gh run list --repo unagents/kuroco --limit 2` で Actions の新しい run が無い事、main が `cc5e1b7` のままである事を読む。
 3. issue #24 の終了条件 3 件を、PR #27 / #28 / #30 と `docs/handoff.md` の記録で照合し、満たす時だけ Close する。#23 は OPEN のままにする。
 4. 下流（bantou 側）へ、develop の新しい SHA と候補 `09bb917` の差が `docs/` だけである事を共有する。
+
+## 2026-12-29 08:45 JST 追記（最新）: PR #30 の develop 統合と issue #24 の Close（#24）
+
+対象 branch: `docs/24-close-handoff`（base develop `d93eac4`）。worktree: `.git/kuroco-logs/fix24-doc-wt`。この節は 08:40 JST の追記より新しい。08:40 の追記の「PR #30 は未 merge」「issue #24 は OPEN」は古い状態。
+
+### 実施した事
+- PR #30 を通常の merge commit で develop へ統合した。develop は `d93eac42f40e920d307126f6385aefb3bfe7f73a`。
+- issue #24 の終了条件 3 件を照合し、根拠の comment（https://github.com/unagents/kuroco/issues/24#issuecomment-8168120179）を付けて Close した（`CLOSED / COMPLETED`、2026-12-28T23:43:58Z）。
+  - 条件 3 の確認: `09bb917` の clean な worktree（`.git/kuroco-logs/cand-09bb917-src`）で typecheck・`test:node`・`test:bun` が exit 0、末尾の集計は 14/14 passed。
+
+### 確認できた事実（Close 直後の読み戻し）
+- #23 は OPEN。#29 は OPEN。
+- main は `cc5e1b7`、develop は `d93eac4`。
+- Actions の最新の run は 2026-12-22T03:59:18Z の `50967921564` で、新しい run は無い。
+- `packages`・`acceptance`・`package-lock.json` は `09bb917` と `d93eac4` で同一。候補 `candidates/09bb917…` の `SHA256SUMS` は再計算で 2 件とも一致（08:40 の追記を参照）。
+
+### 変更 file
+- この枝: `docs/handoff.md`（この追記だけ）。code・試験・workflow の変更は無い。
+
+### 未実施・未検証
+- 受入は `09bb917` / `d93eac4` では再実行していない。記録が在るのは `5d301f5` の PASS。
+- `d93eac4` から tgz を作り直してはいない（digest の照合は `09bb917` の候補に対して行った）。
+- `busy` の検査は repo の外の隔離 fixture だけ。repo の試験には足していない。実 browser・実 Host（`mcpappsandbox://`、WKWebView）・Bun では未実行。
+- #24 と PR #27 / #28 / #30 の Development リンクは、Close の時点では補完を確認していない。
+- #29: 版別の archive URL を直接渡す任意版への更新は未対応のまま（実装しない判断。issue の comment を参照）。
+- main への統合・workflow の変更・正式公開は行っていない（不可の指示のまま）。
+
+### 次に再開する手順
+1. `gh pr list --repo unagents/kuroco --head docs/24-close-handoff` でこの追記の PR の状態を読む。merge は sam / sam-http の判断を受けてから行う。
+2. `gh issue view 24 --repo unagents/kuroco --json state,closedByPullRequestsReferences` で #24 の状態と Development リンクを読む。
+3. 親 #23 の合流・配布・後始末は親の担当。指示が来たら `check_messages` で読んでから着手する。
