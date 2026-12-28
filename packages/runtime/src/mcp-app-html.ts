@@ -34,6 +34,8 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
   var root = document.getElementById('root')
   var seq = 0
   var waiting = {}
+  // 試行の途中（開始の応答待ち・対話の画面・対話への応答待ち）の間は true。この間は Host からの一覧の通知で画面を描き直さない
+  var busy = false
   function post(msg) { window.parent.postMessage(msg, '*') }
   function request(method, params) {
     return new Promise(function (resolve, reject) {
@@ -52,7 +54,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
       if (m.error) w.reject(new Error('host error')); else w.resolve(m.result)
       return
     }
-    if (m.method === 'ui/notifications/tool-result' && m.params && m.params._meta && m.params._meta[K] && m.params._meta[K].agents) showList(m.params._meta[K])
+    if (!busy && m.method === 'ui/notifications/tool-result' && m.params && m.params._meta && m.params._meta[K] && m.params._meta[K].agents) showList(m.params._meta[K])
   })
   function call(name, args) {
     return request('tools/call', { name: name, arguments: args }).then(function (r) { return (r && r._meta && r._meta[K]) || {} })
@@ -65,7 +67,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
   }
   function button(text, fn) { var b = el('button', text); b.type = 'button'; b.addEventListener('click', fn); return b }
   function clear() { while (root.firstChild) root.removeChild(root.firstChild) }
-  function showError(e) { clear(); root.appendChild(el('p', (e && e.code ? e.code + ': ' : '') + ((e && e.message) || 'failed'), 'err')); root.appendChild(button('戻る', reload)) }
+  function showError(e) { busy = false; clear(); root.appendChild(el('p', (e && e.code ? e.code + ': ' : '') + ((e && e.message) || 'failed'), 'err')); root.appendChild(button('戻る', reload)) }
   function reload() { call(T.status, {}).then(showList, showError) }
 
   function fieldsForm(fields, submitLabel, onSubmit) {
@@ -96,6 +98,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
   }
 
   function showList(data) {
+    busy = false
     clear()
     var agents = data.agents || []
     if (agents.length === 0) root.appendChild(el('p', '登録済みのエージェントはありません'))
@@ -116,7 +119,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
       root.appendChild(s)
     })
   }
-  function begin(args) { clear(); root.appendChild(el('p', '...')); call(T.start, args).then(step, showError) }
+  function begin(args) { busy = true; clear(); root.appendChild(el('p', '...')); call(T.start, args).then(step, showError) }
   function answer(v, response) {
     clear(); root.appendChild(el('p', '...'))
     // 応答の後（承認待ちなど）も取り消せる。結末は応答側の結果で表示する
@@ -127,6 +130,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
     }, showError)
   }
   function step(v) {
+    busy = v.state === 'interaction'
     clear()
     if (v.state === 'done') { root.appendChild(el('p', v.agent + ': ' + v.status.state)); root.appendChild(button('戻る', reload)); return }
     if (v.state !== 'interaction') { showError(v.error); return }

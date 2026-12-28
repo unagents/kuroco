@@ -348,3 +348,13 @@ Host 担当の回答（未実測・親は未確認）
 1. `check_messages` で sam / sam-http / JAI280-TUI の返信を読む。
 2. (3) の修正を採る指示が来たら、`feat/24-auth-runtime` で `mcp-app-html.ts` を直し、`harness.mjs` の 5 番目のケースが上書きされない事と、runtime の試験・build を確かめる。その後、候補を別 branch で作り直し（`candidates/cac9c54` は書き換えない）、CG / Host へ通知する。
 3. 統合は #27 → #28 の順。develop / main / 正式配布の判断は別。
+
+## 2026-12-28 23:21 JST 追記: docs-only の push と sam-http への終了時報告（#24）
+
+この追記は作業ツリーだけに有り、commit / push していない（sam-http へ伝えた PR #28 の head を変えないため）。次に docs を commit する時に一緒に入れる。
+
+- 実施: 23:20 の追記と `docs/auth-contract.md` の +20 行を commit `4bd2d42` にし、`feat/24-auth-runtime` へ push した（`f579a8c..4bd2d42`、fast-forward）。
+- push 後に確認した事実: remote の `feat/24-auth-runtime` と PR #28 の head は `4bd2d428014a508aef02a22ea3e48e82cf6f2067`。`candidates/cac9c54` は `04cbd26`、PR #27 の head は `c95433a` のまま。Actions の実行数は push の前後で同じ（candidates 0 件、feat/24 0 件、全体 12 件）。
+- sam-http へ終了時報告を agent-messenger の pull で送信済み。判断を求めた事は 3 点: (3) の `mcp-app-html.ts` 55 行目の修正を採るか、Host 側の `params.sandbox` の実値と実 origin の実測を誰が行うか、MCP Apps 公式仕様の照合を親が続けるか。返信は未受信。
+- 未実施・未検証と残作業は 23:20 の追記から変わらない。
+- 再開の手順: `check_messages` で返信を読み、23:20 の追記の「次に再開する手順」に従う。
