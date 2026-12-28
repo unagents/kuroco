@@ -175,7 +175,12 @@ export const sonnet = defineModel((options) => ({
 | `kuroco_auth_respond` | app だけ | `attemptId` / `requestId` / `response` で今の対話要求へ答える |
 | `kuroco_auth_cancel` | app だけ | `attemptId` の試行を取り消す |
 
-- 結果の `structuredContent` は `state`（`interaction` / `done` / `failed` / `pending`）と `attemptId`。`interaction` は `requestId` と `request` を持つ。
+- 結果は経路を 2 つに分ける。
+  - 通常応答（`content` / `structuredContent`）: model と ledger へ渡してよい物。agent 名、`state`（`interaction` / `done` / `failed` / `pending`）、対話の種類（`request.kind`）、状態（`status.state`）、失敗の `code` と分類だけ。
+  - 表示用の値（`_meta['kuroco/auth/view']`、key は `AUTH_APP_HOST_VIEW_META_KEY`）: Host の画面にだけ渡す物。上に加えて `attemptId`、`requestId`、`request` の全体（認可 URL・device code）、`status` の全体（`detail` など）、失敗の文面、宣言（`schema`）。画面はここだけを読む。
+- Host は `_meta` を model と ledger へ渡さない。`authAppModelResult(result)` が `_meta` を落とした結果を、`authAppHostView(result)` が表示用の値を返す。
+- tool の引数を ledger へ記録する時は `authAppLedgerArguments(name, args)` を通す。`values` と `response` の中身を落とし、識別子と対話の種類だけを残す。
+- 秘密の入力は app 専用の tool の引数でだけ受け、どちらの経路の結果へも返さない。
 - 応答は、その試行（`attemptId`）のその要求（`requestId`）にだけ届ける。合わない応答・終端の後の応答と取消は `auth_interaction_invalid`。
-- 失敗の時、model から見える文面（`content`）は code だけで、文面は `structuredContent.error` へだけ載せる。
+- 失敗の時、通常応答は code と分類だけで、文面は表示用の値の `error.message` へだけ載せる。
 - `supports` に無い種類の対話を Plugin が求めたら、その試行は `auth_interaction_unsupported` で終わる。

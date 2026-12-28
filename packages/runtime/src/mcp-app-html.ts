@@ -29,6 +29,8 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
 (function () {
   'use strict'
   var T = { status: 'kuroco_auth_status', start: 'kuroco_auth_start', respond: 'kuroco_auth_respond', cancel: 'kuroco_auth_cancel' }
+  // 表示用の値は結果の _meta のこの key にだけ載る（content / structuredContent は model 向けの通常応答）
+  var K = 'kuroco/auth/view'
   var root = document.getElementById('root')
   var seq = 0
   var waiting = {}
@@ -50,10 +52,10 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
       if (m.error) w.reject(new Error('host error')); else w.resolve(m.result)
       return
     }
-    if (m.method === 'ui/notifications/tool-result' && m.params && m.params.structuredContent && m.params.structuredContent.agents) showList(m.params.structuredContent)
+    if (m.method === 'ui/notifications/tool-result' && m.params && m.params._meta && m.params._meta[K] && m.params._meta[K].agents) showList(m.params._meta[K])
   })
   function call(name, args) {
-    return request('tools/call', { name: name, arguments: args }).then(function (r) { return (r && r.structuredContent) || {} })
+    return request('tools/call', { name: name, arguments: args }).then(function (r) { return (r && r._meta && r._meta[K]) || {} })
   }
   function el(tag, text, cls) {
     var e = document.createElement(tag)

@@ -8,7 +8,7 @@ import {
   validateMessage,
   type AgentAuthHandle, type AuthInteraction, type AuthInteractionKind, type AuthInteractionRequest, type AuthInteractionResponse, type AuthSchema, type Message,
 } from '@kuroco/contract'
-import { AUTH_APP_MIME_TYPE, AUTH_APP_RESOURCE_URI, AUTH_APP_TOOLS, createAuthMcpApp, type McpToolResult } from '../src/mcp-app.js'
+import { AUTH_APP_HOST_VIEW_META_KEY, AUTH_APP_MIME_TYPE, AUTH_APP_RESOURCE_URI, AUTH_APP_TOOLS, authAppHostView, authAppLedgerArguments, authAppModelResult, createAuthMcpApp, type McpToolResult } from '../src/mcp-app.js'
 import { createIsolatedSdkForTest } from '../src/sdk.js'
 import { runAll, test } from './harness.js'
 import { makeTar, startServer } from './util.js'
@@ -104,7 +104,71 @@ function pluginSource(tag: string, withAuth: boolean): string {
   return lines.join(NL) + NL
 }
 
-interface Spec { name: string; auth?: AuthSchema; noExport?: boolean }
+/** 合成の CLI。device code を 1 行で出し、stdin の入力を待ってから token を 1 行で出す。止められるまで終わらない。 */
+const FAKE_CLI = "process.stdout.write('CODE WXYZ-1234' + String.fromCharCode(10)); process.stdin.on('data', () => { process.stdout.write('TOKEN tok-cli' + String.fromCharCode(10)) })"
+
+/** 合成の Plugin（CLI spawn 型）。process の起動・入力・停止を Plugin が持ち、runtime は CLI を知らない。 */
+function cliPluginSource(tag: string): string {
+  const lines = [
+    "import { spawn } from 'node:child_process'",
+    `import { defineModel, defineAuth } from '${CONTRACT_URL}'`,
+    `const TAG = '${tag}'`,
+    `const CLI = ${JSON.stringify(FAKE_CLI)}`,
+    'const LF = String.fromCharCode(10)',
+    'const seen = (globalThis.__kurocoAuthSeen ??= [])',
+    'function line(child) {',
+    '  return new Promise((resolve, reject) => {',
+    "    let buf = ''",
+    '    const on = (d) => {',
+    '      buf += String(d)',
+    '      const i = buf.indexOf(LF)',
+    "      if (i >= 0) { child.stdout.off('data', on); resolve(buf.slice(0, i)) }",
+    '    }',
+    "    child.stdout.on('data', on)",
+    "    child.once('exit', () => { reject(new Error('the cli exited')) })",
+    '  })',
+    '}',
+    'export const main = defineModel((options) => ({',
+    '  async query({ prompt }, context) {',
+    "    const out = context.messages('session-' + TAG)",
+    '    let cred',
+    '    try { cred = await context.credential() } catch (e) { cred = { error: String(e && e.code) } }',
+    "    await out.status({ state: 'running', model: 'main-model' })",
+    "    await out.assistant_block({ messageId: 'm1', index: 0, block: 'text', text: JSON.stringify(cred) })",
+    "    await out.result({ type: 'success', finalText: 'done' })",
+    '  },',
+    '  async abort() {},',
+    '}))',
+    'export const auth = defineAuth({',
+    '  async status(ctx) {',
+    '    const s = await ctx.store.get()',
+    "    return s === null ? { state: 'unconfigured' } : { state: 'authenticated', method: s.method }",
+    '  },',
+    '  async authenticate(input, ctx) {',
+    "    const child = spawn(process.execPath, ['-e', CLI], { stdio: ['pipe', 'pipe', 'ignore'] })",
+    "    seen.push('spawned:' + TAG + ':' + child.pid)",
+    "    child.once('exit', () => { seen.push('exited:' + TAG) })",
+    '    const stop = () => { child.kill() }',
+    '    if (ctx.signal.aborted) stop()',
+    "    else ctx.signal.addEventListener('abort', stop, { once: true })",
+    '    try {',
+    '      const first = await line(child)',
+    "      await ctx.interact({ kind: 'deviceCode', userCode: first.slice(5), verificationUri: 'https://auth.example.invalid/device' })",
+    "      child.stdin.write('go' + LF)",
+    '      const second = await line(child)',
+    "      await ctx.store.set({ method: 'device', token: second.slice(6) })",
+    "      return { state: 'authenticated', method: 'device' }",
+    '    } finally {',
+    "      ctx.signal.removeEventListener('abort', stop)",
+    '      child.kill()',
+    '    }',
+    '  },',
+    '})',
+  ]
+  return lines.join(NL) + NL
+}
+
+interface Spec { name: string; auth?: AuthSchema; noExport?: boolean; cli?: boolean }
 let assetNo = 0
 function asset(tag: string, specs: Spec[]): { url: string; sha256: string } {
   const agents: Record<string, Record<string, unknown>> = {}
@@ -115,7 +179,7 @@ function asset(tag: string, specs: Spec[]): { url: string; sha256: string } {
   }
   const entries = [
     { path: 'manifest.json', data: JSON.stringify({ version: '1.0.0', agents }) },
-    ...specs.map((s) => ({ path: `${s.name}.mjs`, data: pluginSource(`${tag}:${s.name}`, s.auth !== undefined && s.noExport !== true) })),
+    ...specs.map((s) => ({ path: `${s.name}.mjs`, data: s.cli === true ? cliPluginSource(`${tag}:${s.name}`) : pluginSource(`${tag}:${s.name}`, s.auth !== undefined && s.noExport !== true) })),
   ]
   const tgz = gzipSync(makeTar(entries))
   const path = `/auth${assetNo++}/${tag}.tar.gz`
@@ -320,7 +384,8 @@ interface View {
   request?: AuthInteractionRequest; status?: { state: string; method?: string }; error?: { code: string; message: string }
   agents?: Array<{ name: string; schema: unknown; status?: unknown; error?: { code: string } }>; supports?: string[]
 }
-const view = (r: McpToolResult): View => r.structuredContent as View
+/** Host の画面が読む表示用の値（_meta）。model 向けの通常応答（content / structuredContent）とは別の経路。 */
+const view = (r: McpToolResult): View => authAppHostView(r) as View
 const T = AUTH_APP_TOOLS
 
 test('mcp app: 独立した server を持たず、tool 定義・ui resource・handler だけを返す。画面は Kuroco の 1 枚で外部参照が無い', async () => {
@@ -471,6 +536,128 @@ test('mcp app: 取消と close は試行を auth_cancelled で終わらせ、保
   // 終端の後は次の試行を受け付ける
   const done = view(await app.callTool(T.start, { agent: 'agent-p', method: 'api-key', values: { apiKey: 'synthetic-key' } }))
   assert.equal(done.state, 'done')
+})
+
+// ---- Host 表示用の値と、model / ledger 向けの通常応答の分離 ----
+test('mcp app: 表示用の値（URL・device code・文面・宣言）は _meta にだけ載り、model / ledger 向けの応答と記録用の引数には秘密も表示用の値も出ない', async () => {
+  fresh()
+  await load('s1', [{ name: 'agent-p', auth: SCHEMA }])
+  const app = createAuthMcpApp(kuroco)
+  /** Host が model へ渡し、ledger へ記録する物の全部 */
+  const ledger: unknown[] = []
+  const call = async (name: string, args?: Record<string, unknown>): Promise<{ host: View; model: View }> => {
+    const raw = await app.callTool(name, args)
+    assert.deepEqual(Object.keys(raw._meta ?? {}), [AUTH_APP_HOST_VIEW_META_KEY])
+    const modelResult = authAppModelResult(raw)
+    assert.equal('_meta' in modelResult, false)
+    assert.deepEqual(modelResult.structuredContent, raw.structuredContent)
+    ledger.push({ name, arguments: authAppLedgerArguments(name, args), result: modelResult })
+    return { host: view(raw), model: modelResult.structuredContent as View }
+  }
+  const st = await call(T.status)
+  assert.deepEqual(st.model.agents, [{ name: 'agent-p', status: { state: 'unconfigured' } }])
+  assert.deepEqual(st.host.agents, [{ name: 'agent-p', schema: SCHEMA, status: { state: 'unconfigured' } }])
+  assert.equal((st.model.supports ?? []).length, 5)
+  // 認可 URL と試行の ID は表示用にだけ出る
+  const link = await call(T.start, { agent: 'agent-p', method: 'browser' })
+  assert.deepEqual(link.model, { agent: 'agent-p', state: 'interaction', request: { kind: 'openLink' } })
+  assert.equal((link.host.request as { url?: string }).url, 'https://auth.example.invalid/authorize?state=synthetic')
+  assert.equal(typeof link.host.attemptId, 'string')
+  assert.equal(typeof link.host.requestId, 'string')
+  // 失敗の文面は表示用にだけ出る。model 向けは code と分類だけ
+  const cancelled = await call(T.cancel, { attemptId: link.host.attemptId })
+  assert.equal(cancelled.model.state, 'failed')
+  assert.equal(cancelled.model.error?.code, 'auth_cancelled')
+  assert.deepEqual(Object.keys(cancelled.model.error ?? {}).sort(), ['category', 'code'])
+  assert.equal(typeof cancelled.host.error?.message, 'string')
+  await sleep(10)
+  // device code は表示用にだけ出る
+  const dev = await call(T.start, { agent: 'agent-p', method: 'device' })
+  assert.deepEqual(dev.model, { agent: 'agent-p', state: 'interaction', request: { kind: 'deviceCode' } })
+  assert.equal((dev.host.request as { userCode?: string }).userCode, 'ABCD-EFGH')
+  await call(T.cancel, { attemptId: dev.host.attemptId })
+  await sleep(10)
+  // 秘密の入力は、失敗でも成功でも、どちらの経路の結果にも記録用の引数にも出ない
+  const thrown = await call(T.start, { agent: 'agent-p', method: 'api-key', values: { apiKey: 'synthetic-throw' } })
+  assert.equal(thrown.model.error?.code, 'auth_failed')
+  assert.equal(JSON.stringify(thrown.host).includes('synthetic-throw'), false)
+  const done = await call(T.start, { agent: 'agent-p', method: 'api-key', values: { apiKey: 'synthetic-key' } })
+  assert.deepEqual(done.model, { agent: 'agent-p', state: 'done', status: { state: 'authenticated' } })
+  assert.deepEqual(done.host.status, { state: 'authenticated', method: 'api-key' })
+  assert.equal(JSON.stringify(done.host).includes('synthetic-key'), false)
+  // 引数にも結果にも無い tool 名・形の崩れた入力でも、記録用の引数は識別子と対話の種類だけ
+  assert.deepEqual(authAppLedgerArguments(T.start, { agent: 'agent-p', method: 'api-key', values: { apiKey: 'synthetic-key' } }), { agent: 'agent-p', method: 'api-key' })
+  assert.deepEqual(authAppLedgerArguments(T.respond, { attemptId: 'a1', requestId: 'r1', response: { kind: 'code', code: 'synthetic-code' } }), { attemptId: 'a1', requestId: 'r1', response: { kind: 'code' } })
+  assert.deepEqual(authAppLedgerArguments(T.respond, { attemptId: 'a1', requestId: 'r1', response: { kind: 'secret', values: { password: 'synthetic-pass' } } }), { attemptId: 'a1', requestId: 'r1', response: { kind: 'secret' } })
+  assert.deepEqual(authAppLedgerArguments(T.respond, { attemptId: 'a1', requestId: 'r1', response: { kind: 'synthetic-kind' } }), { attemptId: 'a1', requestId: 'r1', response: {} })
+  assert.deepEqual(authAppLedgerArguments('other_tool', { values: { apiKey: 'synthetic-key' } }), {})
+  assert.deepEqual(authAppLedgerArguments(T.start, 'synthetic-key'), {})
+  // model と ledger へ渡る物の全部に、秘密・認可 URL・device code・token・宣言・文面が無い
+  assert.equal(ledger.length, 7)
+  assert.equal(/synthetic|auth\.example|ABCD-EFGH|tok-|schema|message|userCode|url|requestId/.test(JSON.stringify(ledger)), false)
+})
+
+// ---- CLI spawn 型の Plugin（#24 の終了条件 2）----
+const count = (prefix: string): number => seen().filter((s) => s.startsWith(prefix)).length
+const spawnedPids = (): number[] => seen().filter((s) => s.startsWith('spawned:')).map((s) => Number(s.slice(s.lastIndexOf(':') + 1)))
+function alive(pid: number): boolean { try { process.kill(pid, 0); return true } catch { return false } }
+async function allExited(): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (count('spawned:') === count('exited:') && spawnedPids().every((pid) => !alive(pid))) return
+    await sleep(25)
+  }
+  assert.fail(`the cli process was not stopped: ${JSON.stringify(seen())}`)
+}
+const deviceShown: Answer = (req) => {
+  if (req.kind !== 'deviceCode') throw new Error(`unexpected interaction: ${req.kind}`)
+  return { kind: 'deviceCode', shown: true }
+}
+
+test('auth: CLI spawn 型の Plugin も TS 型と同じ I/F で完走する。対話を渡さない既定では未対応で終わり、保存せず、process を残さない', async () => {
+  const p = fresh()
+  await load('c1', [{ name: 'agent-cli', auth: SCHEMA, cli: true }, { name: 'agent-ts', auth: SCHEMA }])
+  seen().length = 0
+  // 既定（対話なし）: 明示的な失敗で、保存しない
+  await rejects(() => authOf('agent-cli').authenticate({ method: 'device' }), 'auth_interaction_unsupported')
+  await allExited()
+  assert.equal(count('spawned:'), 1)
+  assert.equal(existsSync(storeFile(p, 'agent-cli')), false)
+  assert.deepEqual(await authOf('agent-cli').status(), { state: 'unconfigured' })
+  // deviceCode を実行できる Host: CLI の出した code が Host へ届き、CLI の出した token が保護 store へ入る
+  const h = host(['deviceCode'], deviceShown)
+  const ok = await authOf('agent-cli').authenticate({ method: 'device' }, h)
+  assert.equal(ok.state, 'authenticated')
+  assert.equal(h.asked.length, 1)
+  assert.equal((h.asked[0] as { userCode?: string }).userCode, 'WXYZ-1234')
+  await allExited()
+  assert.equal(count('spawned:'), 2)
+  assert.deepEqual(await authOf('agent-cli').status(), { state: 'authenticated', method: 'device' })
+  assert.deepEqual(await credentialSeenBy('agent-cli'), { method: 'device', token: 'tok-cli' })
+  assert.equal(readFileSync(p.manifestPath, 'utf8').includes('tok-cli'), false)
+  // TS 型は同じ入口・同じ呼び方で完走し、互いの保存を読まない
+  const ts = await authOf('agent-ts').authenticate({ method: 'browser' }, host(['openLink', 'callback', 'code'], oauthAnswer(true)))
+  assert.equal(ts.state, 'authenticated')
+  assert.deepEqual(await credentialSeenBy('agent-ts'), { method: 'browser', token: 'tok-via-callback' })
+  assert.deepEqual(await credentialSeenBy('agent-cli'), { method: 'device', token: 'tok-cli' })
+})
+
+test('auth: CLI spawn 型の取消は auth_cancelled で終わり、Plugin が process を止め、保存しない', async () => {
+  const p = fresh()
+  await load('c2', [{ name: 'agent-cli', auth: SCHEMA, cli: true }])
+  seen().length = 0
+  const ac = new AbortController()
+  // 対話の途中で取り消す。応答は取消の後に遅れて返る
+  const h = host(['deviceCode'], async (req) => { setTimeout(() => { ac.abort() }, 20); await sleep(200); return deviceShown(req) }, ac.signal)
+  await rejects(() => authOf('agent-cli').authenticate({ method: 'device' }, h), 'auth_cancelled')
+  await allExited()
+  assert.equal(count('spawned:'), 1)
+  await sleep(250)
+  assert.equal(existsSync(storeFile(p, 'agent-cli')), false)
+  assert.deepEqual(await authOf('agent-cli').status(), { state: 'unconfigured' })
+  // 終端の後は次の試行を受け付ける
+  const ok = await authOf('agent-cli').authenticate({ method: 'device' }, host(['deviceCode'], deviceShown))
+  assert.equal(ok.state, 'authenticated')
+  await allExited()
 })
 
 const failed = await runAll()

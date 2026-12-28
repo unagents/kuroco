@@ -65,3 +65,58 @@
 2. レビューの指摘があれば、この worktree で直し、`npm run typecheck && npm run test:node && npm run test:bun && npm run acceptance && npm run acceptance:mutation` を通してから push する。
 3. #27 が先に merge されたら、`feat/24-auth-runtime` を `develop` へ rebase し、同じ検査を回す。
 4. agent-messenger の未読（sam）を確認する。
+
+## 2026-12-28 追記（最新）: CLI spawn 型の runtime 試験と、Host 表示用の値と model / ledger 向け応答の分離（#24）
+
+上の節は commit `295e96f` 時点の記録（古い状態）。この節が最新で、食い違う所はこの節を正とする。
+
+### 状態（この追記の時点）
+
+- branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`）、PR #28（base `develop`、未 merge、レビュー未受領）。この追記は `295e96f` の次の commit に入る。
+- 依頼元: sam / sam-http（agent-messenger）。sam-http の 13:03Z の指示は「Host に表示する値と model に渡す通常応答を分離し、秘密値の model / ledger 漏れを防ぐ正式経路を定義・隔離検証する。CodeGraph#34 と Bantou#143 は同じ型を消費し、別の試行状態の実装は禁止」。
+- codegraph #34 の担当（peer `p33xs64h`）から adapter の入口・import・表示用の経路の質問があり、回答済み（分離は未 push と伝えた時点の回答）。
+
+### 実施内容
+
+- runtime 側の試験へ CLI spawn 型の fixture を追加（上の節の「未実施」にあった項目を解消）。完走・対話なしの既定での未対応・取消での process 停止と非保存を検査する。
+- 共通 MCP App adapter の結果を 2 経路に分離した。
+  - 通常応答（`content` / `structuredContent`）: agent 名・状態・対話の種類・失敗の code と分類だけ。許可した項目だけを写す方式。
+  - 表示用の値（`_meta['kuroco/auth/view']`、`AUTH_APP_HOST_VIEW_META_KEY`）: `attemptId` / `requestId`・認可 URL・device code・`status` の全体・失敗の文面・宣言。画面（`mcp-app-html.ts`）はここだけを読む。
+  - Host 用の補助を `@kuroco/runtime/mcp-app` へ追加: `authAppHostView`、`authAppModelResult`（`_meta` を落とす）、`authAppLedgerArguments`（`values` / `response` の中身を落とす）。
+- `docs/auth-contract.md` の 11 節を分離後の形へ更新。
+
+### 変更ファイル（この追記の commit）
+
+`docs/auth-contract.md`、`docs/handoff.md`、`packages/runtime/src/mcp-app.ts`、`packages/runtime/src/mcp-app-html.ts`、`packages/runtime/test/auth.ts`。
+
+### 検証（ローカル、`auth24-wt`、2026-12-28）
+
+実施して通った物（この文書の追記前の作業ツリーで実行。その後の変更はこの文書だけ）:
+
+- `npm run typecheck`: exit 0
+- `npm run test:node` / `npm run test:bun`: exit 0（認証の runtime 試験 13/13。内訳の追加は CLI spawn 型 2 件と分離の隔離 1 件）
+- `npm run acceptance`: PASS
+- `npm run acceptance:mutation`: PASS
+- 試験後に CLI fixture の残留 process が無いこと（`pgrep`）
+
+未実施・未検証:
+
+- 実 Host（Bantou / CodeGraph）・実 OAuth・実 CLI での実測。試験は合成 fixture だけ。
+- 実 Host の MCP Apps 実装が、tool 結果の `_meta` を画面へ渡し、model と ledger へ渡さないこと。分離は Host がこの前提を守る時だけ成り立つ。隔離の試験は `authAppModelResult` / `authAppLedgerArguments` を通した物だけを見ている。
+- 共通 MCP App の HTML を画面として動かす確認（自動試験でも実 Host でも未実施）。`_meta` を読む変更後の HTML も同じく未実行。
+- Windows での保護 store。
+- GitHub Actions は使っていない。
+
+### 残作業・阻害要因
+
+- #27 → #28 の順でレビューと merge（判断は依頼元）。
+- CodeGraph#34 / Bantou#143 側での受入。Host が `_meta` を model / ledger へ渡さない実装になっているかは各 Host 側の確認が要る。
+- sam へ判断を依頼中: 保護 store の暗号化の要否、試行の期限を設定する公開の口、merge 順とレビュー担当。返信は未受領。
+- `kuroco_auth_status` は model からも見える tool で、その結果の `_meta` に宣言（`schema`）が載る。宣言は秘密ではないが、Host が `_meta` を model へ渡す実装だと model へ届く。
+
+### 再開の手順
+
+1. `cd .git/kuroco-logs/auth24-wt`。`git status`、`git log --oneline -3`、`gh pr view 28 --repo unagents/kuroco` で状態を確認する。
+2. agent-messenger の未読（sam / sam-http / `p33xs64h`）を確認する。push 後の SHA を sam と `p33xs64h` へ送ったかを、会話の記録で確認する（この文書の commit 時点では未送信）。
+3. 指摘があればこの worktree で直し、`npm run typecheck && npm run test:node && npm run test:bun && npm run acceptance && npm run acceptance:mutation` を通してから push する。
+4. #27 が先に merge されたら `feat/24-auth-runtime` を `develop` へ rebase し、同じ検査を回す。

@@ -23,7 +23,12 @@ export const AUTH_APP_TOOLS = Object.freeze({
 } as const)
 
 export interface McpToolDefinition { name: string; description: string; inputSchema: Record<string, unknown>; _meta: Record<string, unknown> }
-export interface McpToolResult { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean }
+/**
+ * tool の結果。経路を 2 つに分ける。
+ * - content / structuredContent: model と ledger へ渡してよい通常応答。agent 名・状態・対話の種類・失敗 code だけ。
+ * - _meta[AUTH_APP_HOST_VIEW_META_KEY]: Host の画面にだけ渡す表示用の値（認可 URL・device code・detail・失敗の文面・宣言）。model と ledger へ渡さない。
+ */
+export interface McpToolResult { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; _meta?: Record<string, unknown>; isError?: boolean }
 export interface McpResourceDefinition { uri: string; name: string; mimeType: string }
 export interface McpResourceContents { contents: Array<{ uri: string; mimeType: string; text: string }> }
 
@@ -70,6 +75,72 @@ function str(o: Record<string, unknown>, k: string): string {
   const v = o[k]
   if (typeof v !== 'string' || v.length === 0 || v.length > 200) throw bad(`${k} must be a non-empty string`)
   return v
+}
+
+/** Host の画面にだけ渡す表示用の値を載せる _meta の key。 */
+export const AUTH_APP_HOST_VIEW_META_KEY = 'kuroco/auth/view'
+
+/** 短い文字列の項目だけを写す（それ以外の項目・型は落とす）。 */
+function pick(v: unknown, keys: readonly string[]): Record<string, unknown> | undefined {
+  if (!isObject(v)) return undefined
+  const o = v as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  for (const k of keys) { const x = o[k]; if (typeof x === 'string' && x.length > 0 && x.length <= 200) out[k] = x }
+  return out
+}
+function kindOf(v: unknown): Record<string, unknown> | undefined {
+  const o = pick(v, ['kind'])
+  if (o === undefined) return undefined
+  const kinds: readonly string[] = AUTH_INTERACTION_KINDS
+  return typeof o['kind'] === 'string' && kinds.includes(o['kind']) ? o : {}
+}
+/** 表示用の値から、model へ渡してよい項目（agent 名・状態・対話の種類・失敗 code）だけを写す。許可した項目以外は写さない。 */
+function modelView(view: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = pick(view, ['agent', 'state']) ?? {}
+  const request = kindOf(view['request'])
+  if (request !== undefined) out['request'] = request
+  const status = pick(view['status'], ['state'])
+  if (status !== undefined) out['status'] = status
+  const error = pick(view['error'], ['code', 'category'])
+  if (error !== undefined) out['error'] = error
+  const agents = view['agents']
+  if (Array.isArray(agents)) {
+    out['agents'] = agents.map((a: unknown) => {
+      const o: Record<string, unknown> = pick(a, ['name']) ?? {}
+      const src: Record<string, unknown> = isObject(a) ? (a as Record<string, unknown>) : {}
+      const s = pick(src['status'], ['state'])
+      if (s !== undefined) o['status'] = s
+      const e = pick(src['error'], ['code', 'category'])
+      if (e !== undefined) o['error'] = e
+      return o
+    })
+  }
+  const supports = view['supports']
+  if (Array.isArray(supports)) out['supports'] = supports.filter((k: unknown) => typeof k === 'string')
+  return out
+}
+
+/** Host の画面へ渡す表示用の値を取り出す。model と ledger へ渡さない。 */
+export function authAppHostView(result: McpToolResult): Record<string, unknown> {
+  const meta = result._meta
+  const v = meta === undefined ? undefined : meta[AUTH_APP_HOST_VIEW_META_KEY]
+  return isObject(v) ? (v as Record<string, unknown>) : {}
+}
+/** model と ledger へ渡してよい結果（表示用の _meta を落とした物）。 */
+export function authAppModelResult(result: McpToolResult): { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean } {
+  const out: { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean } = { content: result.content.map((c) => ({ type: 'text', text: c.text })), structuredContent: result.structuredContent }
+  if (result.isError === true) out.isError = true
+  return out
+}
+/** ledger へ記録してよい引数。秘密を含み得る values と response の中身を落とし、識別子と対話の種類だけを残す。 */
+export function authAppLedgerArguments(name: string, args: unknown): Record<string, unknown> {
+  const keys = name === AUTH_APP_TOOLS.start ? ['agent', 'method'] : name === AUTH_APP_TOOLS.status ? ['agent'] : name === AUTH_APP_TOOLS.respond ? ['attemptId', 'requestId'] : name === AUTH_APP_TOOLS.cancel ? ['attemptId'] : []
+  const out: Record<string, unknown> = pick(args, keys) ?? {}
+  if (name === AUTH_APP_TOOLS.respond && isObject(args)) {
+    const r = kindOf((args as Record<string, unknown>)['response'])
+    if (r !== undefined) out['response'] = r
+  }
+  return out
 }
 
 const UI_ALL = Object.freeze({ resourceUri: AUTH_APP_RESOURCE_URI, visibility: Object.freeze(['model', 'app']) })
@@ -145,7 +216,8 @@ export function createAuthMcpApp(source: AuthMcpAppSource, options?: AuthMcpAppO
     if (v['state'] === 'done') return `${head}: ${(v['status'] as AuthStatus).state}`
     return `${head}: pending`
   }
-  const ok = (text: string, structuredContent: Record<string, unknown>): McpToolResult => ({ content: [{ type: 'text', text }], structuredContent })
+  /** 表示用の値は _meta へだけ載せ、通常応答（content / structuredContent）は許可した項目だけにする。 */
+  const ok = (text: string, hostView: Record<string, unknown>): McpToolResult => ({ content: [{ type: 'text', text }], structuredContent: modelView(hostView), _meta: { [AUTH_APP_HOST_VIEW_META_KEY]: hostView } })
 
   async function status(args: unknown): Promise<McpToolResult> {
     const o = argsOf(args, ['agent'])
@@ -220,8 +292,8 @@ export function createAuthMcpApp(source: AuthMcpAppSource, options?: AuthMcpAppO
         throw new KurocoError('contract', 'unknown_tool', 'the tool is not part of the Kuroco authentication adapter')
       } catch (e) {
         const error = errorView(e)
-        // model から見える文面は code だけ。文面（Plugin 由来を含み得る）は structuredContent へだけ載せる
-        return { isError: true, content: [{ type: 'text', text: `kuroco auth: failed ${error.code}` }], structuredContent: { error } }
+        // model から見えるのは code と分類だけ。文面（Plugin 由来を含み得る）は表示用の _meta へだけ載せる
+        return { isError: true, content: [{ type: 'text', text: `kuroco auth: failed ${error.code}` }], structuredContent: modelView({ error }), _meta: { [AUTH_APP_HOST_VIEW_META_KEY]: { error } } }
       }
     },
     readResource(uri: string): McpResourceContents {
