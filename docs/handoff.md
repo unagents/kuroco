@@ -126,3 +126,14 @@
 - 上の「再開の手順」2 の「未送信」は古い状態。`cac9c54` の push 後に、sam と `p33xs64h`（codegraph #34 担当）へ SHA と内容を agent-messenger で送信済み。どちらも返信は未受領。
 - 両者へ伝えた head は `cac9c54`。この追記の commit はその上に載る文書だけの変更で、コードと `docs/auth-contract.md` は `cac9c54` と同じ。
 - この追記の commit の後に検査は再実行していない（変更はこの文書だけ）。
+
+### 追記（2026-12-28、`d9fd662` の push 後。この節が最新）
+
+- bantou #183 の担当（peer `JAI280-TUI`、MCP Apps の host 側）から、`createAuthMcpApp` の型・Host との境界・完了と取消の通知・Host 限定 data について問い合わせがあり、agent-messenger で回答済み。返信は未受領。
+- 回答で伝えた事（相手の前提と合わない点を含む）:
+  - 相手が見ていた `295e96f` は古い形。読む先は `feat/24-auth-runtime` の `d9fd662`（コードは `cac9c54` と同じ）。
+  - Host が実装して渡す関数は無い。渡すのは `source`（`agents[name].auth`）と `options.supports` だけ。`AuthInteraction` は adapter が試行ごとに内部で作る。
+  - adapter から Host への通知（callback / event）の型は無い。終端は `callTool` の戻り値で返る。相手の前提（`requestId` と outcome だけの通知）とは合わない。通知が要るなら未実装で、形を知らせてもらい sam へ上げる、と伝えた。
+  - 「Host には渡すが iframe へは出さない」値の経路は無い。`_meta['kuroco/auth/view']` は iframe に見せる値で、分けている相手は model と ledger。
+- 残作業へ追加: bantou #183 側が Host への通知、または iframe へ出さない Host 限定の経路を必要とするかの確認（相手の返信待ち）。必要となった場合は未実装で、sam の判断が要る。
+- この追記の commit の後に検査は再実行していない（変更はこの文書だけ）。
