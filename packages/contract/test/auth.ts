@@ -1,10 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import {
-  AUTH_ERRORS, AUTH_EXPORT_NAME, attachAuthStore, authError, defineAuth, isAuthExport, validateAssetManifest, validateAuthInput,
+  AUTH_ERRORS, AUTH_EXPORT_NAME, authError, bindModel, defineAuth, defineModel, isAuthExport, validateAssetManifest, validateAuthInput,
   validateAuthInteractionRequest, validateAuthInteractionResponse, validateAuthSchema, validateAuthStatus,
   type AuthContext, type AuthExport, type AuthInteractionKind, type AuthInteractionRequest, type AuthInteractionResponse, type AuthSchema,
-  type AuthSecret, type AuthStatus, type AuthStore, type Validation,
+  type AuthSecret, type AuthStatus, type AuthStore, type Model, type Validation,
 } from '../src/internal.js'
 import * as pub from '../src/index.js'
 import { assert, runAll, test } from './harness.js'
@@ -130,7 +130,6 @@ test('defineAuth: brands the export and rejects non-implementations', async () =
     await rejects(() => defineAuth(bad as never), 'auth_export_invalid')
   }
   assert.equal(typeof pub.defineAuth, 'function')
-  assert.ok(!('attachAuthStore' in pub), 'attachAuthStore is internal')
   assert.ok(!('isAuthExport' in pub), 'isAuthExport is internal')
 })
 
@@ -148,12 +147,30 @@ test('defineAuth: a status that breaks the contract never reaches the caller', a
   await assert.rejects(sync.status({ agent: 'a', store: { get: async () => null } }), /sync/)
 })
 
-test('defineAuth: credential needs the protected store attached by the runtime', async () => {
+test('credential: bound per model instance, with no shared state on the export', async () => {
+  const seen: Array<AuthSecret | null> = []
+  const model = defineModel(() => ({
+    async query(_input, context) { seen.push(await context.credential()) },
+    async abort() { /* nothing to stop */ },
+  }))
+  const run = async (m: Model): Promise<void> => {
+    const it = m.query({ prompt: 'x' })[Symbol.asyncIterator]()
+    while ((await it.next()).done !== true) { /* no output */ }
+  }
+  // 同じ export（同じ入口を共有する複数 agent に相当）から作った instance は、それぞれ自分の束縛だけを読む。後からの束縛で差し替わらない
+  const a = bindModel(model, {}, { credential: async () => ({ apiKey: 'synthetic-key-a' }) })
+  const b = bindModel(model, {}, { credential: async () => ({ apiKey: 'synthetic-key-b' }) })
+  await run(b)
+  await run(a)
+  await run(b)
+  assert.deepEqual(seen, [{ apiKey: 'synthetic-key-b' }, { apiKey: 'synthetic-key-a' }, { apiKey: 'synthetic-key-b' }])
+  // 束縛の無い生成は読めない（他の instance の束縛へ代替しない）
+  await rejects(() => run(model({})), 'auth_store_unavailable')
+  assert.equal(seen.length, 3)
   const exp = defineAuth({ status: async () => ({ state: 'unconfigured' }), authenticate: async () => ({ state: 'unconfigured' }) })
-  await rejects(() => exp.credential(), 'auth_store_unavailable')
-  attachAuthStore(exp, async () => ({ apiKey: 'synthetic-key' }))
-  assert.deepEqual(await exp.credential(), { apiKey: 'synthetic-key' })
-  assert.throws(() => attachAuthStore({} as AuthExport, async () => null), (e) => codeOf(e) === 'auth_export_invalid')
+  assert.ok(!('credential' in exp), 'the auth export holds no store reader')
+  assert.throws(() => bindModel((() => ({})) as never, {}, { credential: async () => null }), (e) => codeOf(e) === 'invalid_export')
+  assert.ok(!('bindModel' in pub), 'bindModel is internal')
 })
 
 test('auth errors map to the existing failure categories', () => {

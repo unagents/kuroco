@@ -56,7 +56,7 @@ interface AuthInteraction {
 ```
 
 状態は 6 つで、互いに区別する: `unsupported`（未対応 Plugin）/ `not_required`（認証不要）/ `unconfigured`（未設定）/ `authenticated` / `expired`（期限切れ）/ `invalid`（無効）。
-`AuthStatus` は未知の欄を拒否する。秘密を載せる場所は無い。
+`AuthStatus` は未知の欄を拒否する。秘密専用の欄は無い。ただし `detail` は任意の文字列で、秘密を含まないことを型や検査では保証しない（7 節）。
 
 `authenticate` の結末:
 
@@ -103,7 +103,7 @@ export const auth = defineAuth({
   async authenticate(input, ctx) { /* 検証・OAuth・CLI ログイン。成功したら ctx.store.set(...) */ },
 })
 export const sonnet = defineModel((options) => ({
-  async query({ prompt }, context) { const credential = await auth.credential() /* 利用時参照 */ },
+  async query({ prompt }, context) { const credential = await context.credential() /* 利用時参照 */ },
   async abort() {},
 }))
 ```
@@ -112,11 +112,12 @@ export const sonnet = defineModel((options) => ({
 - `AuthContext`: `attemptId` / `agent` / `signal`（取消と期限で abort）/ `expiresAt`（epoch ms）/ `supports` / `interact(req)` / `store`（`get` / `set` / `clear`）。
 - CLI spawn 型は process の起動・入力・停止を Plugin が持ち、`signal` で止める。TS / SDK 型は実装の中で直接処理する。どちらも同じ `AuthImplementation`。
 - 既存 CLI の正規の保存先を使う Plugin は、`store` へ秘密を複製しない。
-- `auth.credential()` は、runtime がその agent の保護 store を接続した後だけ読める（未接続は `auth_store_unavailable`）。
+- `context.credential()`（`QueryContext`）は、runtime がその model instance に束縛した agent の保護 store だけを読む。束縛は `createAgent` が生成のたびに行い、export・module 単位の共有状態は無い（同じ入口を共有する複数 agent でも、別 agent の秘密へは届かない）。runtime を通さない生成は `auth_store_unavailable`。
 
 ## 7. 秘密の非露出
 
 - 宣言・`AuthStatus`・失敗の文面・検査の issue に、秘密・認可 URL・code を載せない。検査の issue は path と code と型だけで、入力の値を含めない（試験あり）。
+- 上の項目のうち、`AuthStatus.detail` と失敗の文面（`auth_failed` ほか）は任意の文字列で、秘密を含まないことを型や検査では保証しない。載せないのは Plugin 作者の責務。Host へ通す範囲の限定は runtime（#24）で定め、分離は fixture で検証する。
 - Plugin が未知の欄を付けた状態を返したら `auth_status_invalid` にし、利用側へ通さない（試験あり）。
 - 保存先は agent ごとの保護 store だけ。`agents.json`・一般イベント・ログ・model へ出さない（保存と権限の実装は #24）。
 
@@ -135,7 +136,7 @@ export const sonnet = defineModel((options) => ({
 
 ## 10. この契約候補で未確定・未検証の物
 
-- 保護 store の実体（保存先・権限・暗号化の要否）と、`attachAuthStore` を呼ぶ時機。
+- 保護 store の実体（保存先・権限・暗号化の要否）と、model instance へ読み取りを束縛する実装。
 - 試行の既定の期限。
 - MCP App adapter の tool / resource の名前と HTML。
 - 実 OAuth・実 CLI・実 Host（Bantou / CodeGraph）での実測。ここの試験は合成 fixture だけ。

@@ -145,10 +145,11 @@ export interface AuthImplementation {
   authenticate(input: AuthInput, ctx: AuthContext): Promise<AuthStatus>
 }
 
-/** defineAuth が作る named export。credential は query 実行時に Plugin 自身が保護 store を読むための参照。 */
-export interface AuthExport extends AuthImplementation {
-  credential(): Promise<AuthSecret | null>
-}
+/**
+ * defineAuth が作る named export。保護 store の読み取りは持たない。
+ * query 実行時の参照は、runtime が model instance ごとに束縛した QueryContext.credential() を使う（export 単位の共有状態は無い）。
+ */
+export type AuthExport = AuthImplementation
 
 /** 認証の失敗コードと失敗分類の対応。新しい失敗分類は足さない。 */
 export const AUTH_ERRORS = {
@@ -405,7 +406,6 @@ export function validateAuthInteractionResponse(req: AuthInteractionRequest, v: 
 
 /** defineAuth が作った export の印。plugin に同梱された Framework の複製どうしでも同じ値になる。 */
 const AUTH_EXPORT = Symbol.for('kuroco.framework.authExport')
-const AUTH_ATTACH = Symbol.for('kuroco.framework.authAttach')
 export const AUTH_FRAMEWORK_VERSION = 1 as const
 
 /**
@@ -417,7 +417,6 @@ export function defineAuth(impl: AuthImplementation): AuthExport {
   if (typeof raw !== 'object' || raw === null || typeof (raw as AuthImplementation).status !== 'function' || typeof (raw as AuthImplementation).authenticate !== 'function') {
     throw authError('auth_export_invalid', 'defineAuth needs an object with status and authenticate functions')
   }
-  let reader: (() => Promise<AuthSecret | null>) | undefined
   const checked = async (run: () => Promise<AuthStatus>): Promise<AuthStatus> => {
     const v = validateAuthStatus(await run())
     if (!v.ok) throw authError('auth_status_invalid', v.issues.map((i) => `${i.path}:${i.code}`).join(', '))
@@ -426,23 +425,12 @@ export function defineAuth(impl: AuthImplementation): AuthExport {
   const out: AuthExport = {
     status: (ctx) => checked(async () => impl.status(ctx)),
     authenticate: (input, ctx) => checked(async () => impl.authenticate(input, ctx)),
-    credential: async () => {
-      if (reader === undefined) throw authError('auth_store_unavailable', 'the protected auth store is not attached to this plugin')
-      return reader()
-    },
   }
   Object.defineProperty(out, AUTH_EXPORT, { value: AUTH_FRAMEWORK_VERSION })
-  Object.defineProperty(out, AUTH_ATTACH, { value: (r: () => Promise<AuthSecret | null>): void => { reader = r } })
   return Object.freeze(out)
 }
 
 /** defineAuth（作者用 Framework の実行時 import）で作られた export か。型だけの準拠は通さない。 */
 export function isAuthExport(v: unknown): v is AuthExport {
   return typeof v === 'object' && v !== null && (v as Record<symbol, unknown>)[AUTH_EXPORT] === AUTH_FRAMEWORK_VERSION
-}
-
-/** runtime 専用: その agent の保護 store の読み取りを、Plugin の auth export へ接続する。index.ts からは公開しない。 */
-export function attachAuthStore(exp: AuthExport, reader: () => Promise<AuthSecret | null>): void {
-  if (!isAuthExport(exp)) throw authError('auth_export_invalid', 'the auth export was not created with defineAuth')
-  ;(exp as unknown as Record<symbol, (r: () => Promise<AuthSecret | null>) => void>)[AUTH_ATTACH]!(reader)
 }
