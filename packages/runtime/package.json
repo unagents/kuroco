@@ -1,7 +1,7 @@
 {
   "name": "@kuroco/runtime",
   "private": true,
-  "version": "0.1.0-rc.2",
+  "version": "0.1.0",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -19,7 +19,7 @@
   },
   "files": ["dist/src", "README.md"],
   "dependencies": {
-    "@kuroco/contract": "0.1.0-rc.2"
+    "@kuroco/contract": "0.1.0"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",
