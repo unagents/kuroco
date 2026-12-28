@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { gzipSync } from 'node:zlib'
 import {
   validateMessage,
@@ -414,6 +415,77 @@ test('mcp app: 独立した server を持たず、tool 定義・ui resource・ha
   const none = await app.callTool(T.status)
   assert.deepEqual(view(none).agents, [])
   assert.equal(none.content[0]?.text, 'kuroco auth: no agents')
+})
+
+type ViewSent = { msg: { id?: number; method?: string }; target: string }
+type ViewEvent = { source: unknown; origin: string; data: unknown }
+/** 画面の script を偽の window / document の上で動かす。親へ送った物（message と送り先）を記録し、画面へ message を届ける口を返す。 */
+function runView(html: string, ancestorOrigins?: string[]): { sent: ViewSent[]; parent: object; deliver: (ev: ViewEvent) => Promise<void> } {
+  const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? ''
+  const sent: ViewSent[] = []
+  const listeners: Array<(ev: ViewEvent) => void> = []
+  const node = (): object => {
+    const kids: unknown[] = []
+    return {
+      get firstChild(): unknown { return kids[0] ?? null },
+      appendChild(c: unknown): unknown { kids.push(c); return c },
+      removeChild(c: unknown): unknown { const i = kids.indexOf(c); if (i >= 0) kids.splice(i, 1); return c },
+      insertBefore(c: unknown): unknown { kids.unshift(c); return c },
+      addEventListener(): void {},
+    }
+  }
+  const root = node()
+  const parent = { postMessage(msg: ViewSent['msg'], target: string): void { sent.push({ msg, target }) } }
+  const window = {
+    parent,
+    location: ancestorOrigins === undefined ? {} : { ancestorOrigins },
+    addEventListener(type: string, fn: (ev: ViewEvent) => void): void { if (type === 'message') listeners.push(fn) },
+  }
+  const document = { getElementById: (): object => root, createElement: (): object => node() }
+  runInNewContext(script, { window, document })
+  return {
+    sent,
+    parent,
+    deliver: async (ev: ViewEvent): Promise<void> => { for (const l of listeners) l(ev); await new Promise<void>((r) => setImmediate(r)) },
+  }
+}
+
+test('mcp app: 画面は親の origin が取れる時は送り先と受信元をその origin に限り、取れない時だけ * で送って送信元（親 window）と id の相関で限る', async () => {
+  fresh()
+  const html = createAuthMcpApp(kuroco).readResource(AUTH_APP_RESOURCE_URI).contents[0]?.text ?? ''
+  const HOST = 'https://host.example'
+  const ok = (id: number | undefined): unknown => ({ jsonrpc: '2.0', id, result: {} })
+
+  // 親の origin が取れる時
+  const a = runView(html, [HOST])
+  assert.equal(a.sent.length, 1)
+  assert.equal(a.sent[0]?.msg.method, 'ui/initialize')
+  assert.equal(a.sent[0]?.target, HOST)
+  const id = a.sent[0]?.msg.id
+  // 親 window からでも origin が違う応答は受けない
+  await a.deliver({ source: a.parent, origin: 'https://other.example', data: ok(id) })
+  assert.equal(a.sent.length, 1)
+  // origin が同じでも親 window でない送信元の応答は受けない
+  await a.deliver({ source: {}, origin: HOST, data: ok(id) })
+  assert.equal(a.sent.length, 1)
+  // 相関の無い id の応答では進まない
+  await a.deliver({ source: a.parent, origin: HOST, data: ok(9999) })
+  assert.equal(a.sent.length, 1)
+  await a.deliver({ source: a.parent, origin: HOST, data: ok(id) })
+  assert.deepEqual(a.sent.slice(1).map((s) => [s.msg.method, s.target]), [['ui/notifications/initialized', HOST], ['tools/call', HOST]])
+
+  // 親の origin が取れない時（ancestorOrigins が無い / opaque origin の 'null' / 空）
+  for (const origins of [undefined, ['null'], []]) {
+    const b = runView(html, origins)
+    assert.equal(b.sent.length, 1)
+    assert.equal(b.sent[0]?.target, '*')
+    await b.deliver({ source: {}, origin: 'null', data: ok(b.sent[0]?.msg.id) })
+    assert.equal(b.sent.length, 1)
+    await b.deliver({ source: b.parent, origin: 'null', data: ok(9999) })
+    assert.equal(b.sent.length, 1)
+    await b.deliver({ source: b.parent, origin: 'null', data: ok(b.sent[0]?.msg.id) })
+    assert.deepEqual(b.sent.slice(1).map((s) => [s.msg.method, s.target]), [['ui/notifications/initialized', '*'], ['tools/call', '*']])
+  }
 })
 
 test('mcp app: 状態の照会は宣言と状態だけを返す。form の入力は保護 store へだけ届き、結果へ秘密を返さない', async () => {

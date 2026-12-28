@@ -36,7 +36,13 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
   var waiting = {}
   // 試行の途中（開始の応答待ち・対話の画面・対話への応答待ち）の間は true。この間は Host からの一覧の通知で画面を描き直さない
   var busy = false
-  function post(msg) { window.parent.postMessage(msg, '*') }
+  // 親（Host または Sandbox proxy）の origin。取れる時は送り先と受信元をこの origin に限る。
+  // 取れない時（親が opaque origin、ancestorOrigins の無い環境）だけ '*' で送り、受信は ev.source と JSON-RPC の id の相関で限る
+  var parentOrigin = (function () {
+    try { var a = window.location.ancestorOrigins; if (a && a.length > 0 && a[0] && a[0] !== 'null') return String(a[0]) } catch (e) {}
+    return null
+  })()
+  function post(msg) { window.parent.postMessage(msg, parentOrigin || '*') }
   function request(method, params) {
     return new Promise(function (resolve, reject) {
       var id = ++seq
@@ -46,6 +52,7 @@ button { margin: 8px 6px 0 0; padding: 4px 10px; }
   }
   window.addEventListener('message', function (ev) {
     if (ev.source !== window.parent) return
+    if (parentOrigin && ev.origin !== parentOrigin) return
     var m = ev.data
     if (!m || m.jsonrpc !== '2.0') return
     if (m.method === undefined && m.id !== undefined && waiting[m.id]) {
