@@ -1,3 +1,4 @@
+import type { AuthSecret } from './auth.js'
 import { KurocoError } from './errors.js'
 import {
   MESSAGE_KINDS,
@@ -174,7 +175,15 @@ export interface MessageWriter {
 export interface QueryContext {
   /** 実行先から得た実際の sessionId を渡す。Framework は sessionId を作らない。 */
   messages(sessionId: string): MessageWriter
+  /**
+   * この model instance に束縛された agent の保護 store を読む（未認証は null）。
+   * 束縛は runtime が生成のたびに行う。束縛の無い生成（runtime を通さない直接の呼び出し）は auth_store_unavailable。
+   */
+  credential(): Promise<AuthSecret | null>
 }
+
+/** runtime が model instance へ束縛する物。公開 I/F ではない。 */
+export interface ModelHost { credential(): Promise<AuthSecret | null> }
 
 export interface PluginImplementation {
   /** 戻り値の Promise の解決がセッションの終了（出力 stream の終端）。拒否は stream の失敗になる。 */
@@ -186,6 +195,7 @@ export type ModelExport = (options: Options) => Model
 
 /** defineModel が作った export の印。plugin に同梱された Framework の複製どうしでも同じ値になる。 */
 const MODEL_EXPORT = Symbol.for('kuroco.framework.modelExport')
+const MODEL_BIND = Symbol.for('kuroco.framework.modelBind')
 export const FRAMEWORK_VERSION = 1 as const
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e))
@@ -487,8 +497,13 @@ function feedOf(p: Prompt, onInput: () => void): Feed {
  */
 export function defineModel(create: (options: Options) => PluginImplementation): ModelExport {
   if (typeof create !== 'function') throw new KurocoError('contract', 'invalid_definition', 'defineModel requires a function')
-  const modelExport = (options: Options): Model => {
+  const build = (options: Options, host: ModelHost | undefined): Model => {
     const bound = checkOptions(options)
+    // 保護 store の読み取りは、この生成に渡された束縛だけを使う（export・module 単位の共有状態を持たない）
+    const credential = async (): Promise<AuthSecret | null> => {
+      if (host === undefined) throw new KurocoError('unsupported', 'auth_store_unavailable', 'the protected auth store is not bound to this model instance')
+      return host.credential()
+    }
     let impl: PluginImplementation
     try { impl = create(bound) } catch (e) {
       if (isKurocoError(e)) throw e
@@ -550,7 +565,7 @@ export function defineModel(create: (options: Options) => PluginImplementation):
         wake()
       }
       let run: Promise<void>
-      try { run = Promise.resolve(impl.query({ prompt: fed.prompt }, Object.freeze({ messages }))) } catch (e) { run = Promise.reject(e) }
+      try { run = Promise.resolve(impl.query({ prompt: fed.prompt }, Object.freeze({ messages, credential }))) } catch (e) { run = Promise.reject(e) }
       run.then(() => { fed.close(); settle('ended') }, (e: unknown) => { fed.close(); settle('failed', e) })
 
       const done = { done: true as const, value: undefined }
@@ -597,6 +612,16 @@ export function defineModel(create: (options: Options) => PluginImplementation):
     }
     return Object.freeze({ query, abort })
   }
+  const modelExport = (options: Options): Model => build(options, undefined)
   Object.defineProperty(modelExport, MODEL_EXPORT, { value: FRAMEWORK_VERSION })
+  Object.defineProperty(modelExport, MODEL_BIND, { value: (options: Options, host: ModelHost): Model => build(options, host) })
   return modelExport
+}
+
+/** runtime 専用: その agent の保護 store の読み取りを束縛した model instance を作る。index.ts からは公開しない。 */
+export function bindModel(exp: ModelExport, options: Options, host: ModelHost): Model {
+  const bind = isModelExport(exp) ? (exp as unknown as Record<symbol, unknown>)[MODEL_BIND] : undefined
+  if (typeof bind !== 'function') throw new KurocoError('contract', 'invalid_export', 'the export was not created with a defineModel that supports the protected auth store')
+  if (typeof host !== 'object' || host === null || typeof host.credential !== 'function') throw new KurocoError('contract', 'invalid_definition', 'bindModel requires a credential reader')
+  return (bind as (options: Options, host: ModelHost) => Model)(options, host)
 }

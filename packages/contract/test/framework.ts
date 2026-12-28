@@ -472,7 +472,10 @@ test('framework: 同じターンで重なった abort()・return() は止める�
   assert.equal((await it2.next()).done, true)
 })
 
-const PUBLIC_EXPORTS = ['KurocoError', 'MESSAGE_KINDS', 'defineModel', 'validateMessage']
+const PUBLIC_EXPORTS = [
+  'AUTH_ERRORS', 'AUTH_EXPORT_NAME', 'AUTH_INTERACTION_KINDS', 'AUTH_STATES', 'KurocoError', 'MESSAGE_KINDS', 'authError', 'defineAuth',
+  'defineModel', 'validateAuthInput', 'validateAuthSchema', 'validateAuthStatus', 'validateMessage',
+]
 const ALL_OPTION_KEYS = [
   'resume', 'sessionId', 'systemPrompt', 'permissionMode', 'mcpServers', 'cwd', 'env', 'allowedTools', 'disallowedTools',
   'sandbox', 'outputFormat', 'maxTurns', 'canUseTool',

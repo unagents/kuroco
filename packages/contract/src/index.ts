@@ -10,5 +10,11 @@ export type {
   AssistantBlockBody, AttachmentRef, ClientRef, ContextBody, Message, MessageKind, NoticeBody, ResultBody, RunErrorCode, RunUsage,
   StatusBody, TaskBody, ToolCallBody, ToolResultBody, UserMessageBody,
 } from './messages.js'
+export { AUTH_ERRORS, AUTH_EXPORT_NAME, AUTH_INTERACTION_KINDS, AUTH_STATES, authError, defineAuth, validateAuthInput, validateAuthSchema, validateAuthStatus } from './auth.js'
+export type {
+  AgentAuthHandle, AuthContext, AuthErrorCode, AuthExport, AuthFormField, AuthImplementation, AuthInput, AuthInteraction, AuthInteractionKind,
+  AuthInteractionRequest, AuthInteractionResponse, AuthMethod, AuthSchema, AuthSecret, AuthState, AuthStatus, AuthStatusContext, AuthStore,
+  AuthStoreReader, AuthValue,
+} from './auth.js'
 export { KurocoError } from './errors.js'
 export type { Failure, FailureCategory } from './errors.js'
