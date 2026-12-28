@@ -227,3 +227,124 @@
 2. PR #27 / #28 のレビューを `gh pr view 27` / `gh pr view 28` で確認し、指摘があれば `feat/23-auth-contract` / `feat/24-auth-runtime` で対応する。
 3. `packages/*/src` を変えた場合、候補は作り直しになる。新しい source の完全な SHA で `candidates/<短い SHA>` を別 branch として作り、既存の `candidates/cac9c54` は書き換えない。push の前に sam の許可を取る。
 4. 候補を取り下げる指示が来た場合は `git push origin --delete candidates/cac9c54`。
+
+## 2026-12-28 23:05 JST 追記: 軽量モデルの子 3 本と独立レビュー 2 本の結果を照合（#23 / #24）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`、HEAD `f579a8c`）、PR #27（head `c95433a`）、PR #28、候補 `candidates/cac9c54`（head `04cbd26`）。この追記は作業ツリーへの書き込みだけで、commit / push はしていない。
+
+### 経緯
+- sam-http の指示（22:53 受信）: 子 1〜3 を、親と履歴を共有しない軽量モデルの独立セッションで並行し、親は統合と判断を担当する。外部 session・新 scope・Actions・実秘密・正式配布は禁止。
+
+### 実施内容（子ごとのモデルと清浄セッションの証拠）
+各子は最初に `read_history` を引数なしで呼び、返った値を報告した。値は子の報告のまま。
+- 子1 candidate の source / digest 照合: `gemini-3.5-flash-lite`。start_turn=1 / end_turn=464 / matched_turns=1 / total_chars=2778。
+- 子2 adapter の state / interaction 契約と Host 最小境界: `gemini-3.8-flash`。1 / 472 / 1 / 2274。読み取りだけ。
+- 子3 CLI fixture と秘密非露出: `gemini-3.8-flash`。1 / 470 / 1 / 3681。書き込みは `.git/kuroco-logs/cand-repack-smoke/child3/verify.mjs` だけ。
+- PR #28 独立レビュー（出し直し）: `gemini-3.8-flash`。1 / 487 / 1 / 2357。読み取りだけ。
+- PR #27 独立レビュー（出し直し）: `gemini-3.8-flash`。1 / 1 / 0 / 0。読み取りだけ。
+- モデル指定なしで出した最初の PR #27 / #28 レビュー 2 本は、道具の呼び出しだけで終わり本文が無かったため、上の 2 本で出し直した。
+
+### 確認できた事実
+子1（remote から取り直した照合。8 項目すべて一致と報告）
+- `candidates/cac9c54` の head は `04cbd26b7063b50c53bbcd9f53b6703c0346c370`、親は `cac9c547bb8d38b18258c8d19e75fcf931accff6` の 1 つ、追加は SOURCE / SHA256SUMS / tgz 2 つの 4 file。
+- SHA-256 と大きさ: contract `c41f42d3…`（61104 bytes）、runtime `ffc27516…`（56661 bytes）。ローカルで作り直した tgz と `cmp` で一致。
+- `cac9c54` から `f579a8c` までの差分は `docs/handoff.md` と `packages/runtime/test/auth.ts` だけ（ahead 5、behind 0）。`candidates/` を head とする Actions の実行は 0 件。
+
+子3（候補 tgz から install した package を node で実行。終了コード 0）
+- status / start / respond / 失敗 / cancel / 契約に合わない respond / 未知の agent の各経路で、合成の印（`MARK-…`）は `content` と `structuredContent` に出なかった。`authAppModelResult` と `authAppLedgerArguments` の出力にも残らなかった。
+- `_meta` には、認可 URL・device code・status の detail の印が載った（設計どおり）。
+- 親が原文で確認: `normalize` は、Plugin が素の `Error` を投げた時は固定文面の `auth_failed` に丸め、認証の失敗コードを持つ `KurocoError` の時だけ文面（500 字まで）を引き継いで `_meta` に載せる。
+- CLI spawn 型の fixture（読み取り）: `node:child_process` の `spawn` で子 process を起動し、TS 型と同じ `authenticate` を通り、`process.kill(pid, 0)` で pid の生死を見ている。
+
+子2 と レビュー 2 本の指摘のうち、親が原文で確認したもの
+1. `docs/auth-contract.md` に、HTML が使う Host 側の `ui/initialize`・`ui/open-link`・`ui/notifications/initialized`・`ui/notifications/tool-result` の記述が無い（`mcp-app-html.ts` 55・140・153・162・163 行目。子2 が書いた行番号は誤り）。子2 の重大度は「高」。
+2. 文書 179 行目は state に `pending` を挙げるが、`start` / `respond` は `settle` で、`cancel` は終端まで待つため、grep で見た範囲では `pending` を返す経路は見当たらない。
+3. `mcp-app-html.ts` 37 行目は `window.parent.postMessage(msg, '*')`。受信側は 46 行目で `ev.source !== window.parent` を見るだけで、origin は見ていない。文書に origin / sandbox / iframe の記述は無い。影響（不正な親 frame への漏れ）は推測で、未確認。
+4. `packages/contract/src/asset.ts` 102 行目の `export_conflict` は model の `x.key` だけを `auth` と比べ、`x.value` を見ていない（PR #27 側）。実際に export 名が衝突するかは未確認。
+5. `validateAuthInteractionRequest` / `validateAuthInteractionResponse` は `index.ts` から export されていない（PR #27 側。意図した範囲かは未確認）。
+
+指摘のうち、親の確認で問題としなかったもの
+- `storeFile` に agent 名の検査が無い: `authHandle` の呼び出し元は `sdk.ts` 347 行目だけで、registry の読み込み時（141 行目）に `PLUGIN_ID_PATTERN` で検査している。防御的な検査の追加は任意。
+- `close()` を怠ると次回まで `auth_attempt_conflict` が残る: 試行の占有は `finally` で解放される（`auth.ts` 233-239 行目）。子2 の記述は推測で、原文では裏付けていない。
+- `AuthStatus` の `method` が任意: 型のコメント（54-59 行目）と `validateAuthStatus` は一致している。必須にするかは契約の判断。
+
+### 変更ファイル
+- `docs/handoff.md`（この追記。未 commit）。
+- git 管理外: `.git/kuroco-logs/child1-digest/`（子1 が取得した 4 file）、`.git/kuroco-logs/cand-repack-smoke/child3/verify.mjs`（子3）。
+- `packages/*/src`、PR #27 / #28、候補 branch は変えていない。
+
+### 未実施・未検証
+- 上の 1〜5 の修正はしていない。レビューの指摘を PR へ comment していない。
+- 取消の試験は `setTimeout` 20ms と `sleep` 200ms / 250ms に依存している（子3 が「弱い」と指摘）。負荷を掛けた繰り返し実行はしていない。
+- 実 Host（Bantou / CodeGraph）、実 OAuth、実 CLI、Windows では実測していない。HTML は画面として動かしていない。
+- 子の報告は親が全項目を再実行したわけではない。親が原文で確かめたのは上に「親が原文で確認」と書いた項目だけ。
+
+### 残作業・阻害要因
+- sam の判断待ち: 1〜5 をどの PR で直すか（1・2・3 は文書と `mcp-app-html.ts` で #28、4・5 は #27）。3 の targetOrigin の決め方は Host との取り決めが要る。
+- 前の追記の判断待ち（保護 store の暗号化、試行の期限の公開の口、#27 → #28 の merge 順）は変わらず残っている。
+
+### 次に再開する手順
+1. agent-messenger の `check_messages` で sam / sam-http の返信を読む。
+2. 直す指示が来たら、4・5 は `feat/23-auth-contract`、1・2・3 は `feat/24-auth-runtime` で対応し、対象の試験と build を実行する。
+3. `packages/*/src` を変えた場合は、前の追記の手順 3 のとおり候補を別 branch で作り直す（`candidates/cac9c54` は書き換えない。push の前に sam の許可を取る）。
+4. この追記を commit / push するかは sam の指示に従う（push すると PR #28 の head が変わる）。
+5. 2026-12-28 23:05 JST: 上の照合結果と判断待ち A〜D（1〜5 を直すか・3 の targetOrigin・この追記の commit / push・前回からの判断待ち）を agent-messenger で sam へ pull 送信済み。返信は未受信。
+
+## 2026-12-28 23:20 JST 追記: sam-http の指示 A〜D への対応（#28 の文書整合、Host 境界の否定 fixture、#27 の 4・5 の判定）
+
+対象: branch `feat/24-auth-runtime`（worktree `.git/kuroco-logs/auth24-wt`、追記前の HEAD `f579a8c`）、PR #27（head `c95433a`、変更なし）、PR #28、候補 `candidates/cac9c54`（head `04cbd26`、変更なし）。直前の 23:05 の追記は当時の状態で、1〜5 の扱いはこの追記が最新。
+
+### 経緯
+- sam-http の指示（23:06 JST 受信）: A-(1) Host の method / 通知を `auth-contract.md` へ記載、A-(2) `pending` は文書の説明を整合（黙って削除しない）を先行 GO。A-(3) iframe 境界は Host #183 担当（JAI280-TUI、21wegmiu）と照合し、合成対照で実証して最小修正案を先に報告。#27 の (4) は反例を確認して実在する欠陥だけ直す、(5) は根拠が無ければ非公開のまま。C: handoff の docs-only commit / push は許可。D: 暗号化と期限の新しい公開の口は拡大しない。統合順は #27 → #28。
+
+### 実施内容
+- `docs/auth-contract.md` に 20 行を追記（削除なし）。(a) `state` 4 種の意味と、今の adapter では `kuroco_auth_start` / `respond` / `cancel` の結果に `pending` が現れない事、画面に `pending` 専用の表示が無い事。(b)「画面が Host へ求める method と通知」の節（`ui/initialize`、`ui/notifications/initialized`、`tools/call`、`ui/open-link`、`ui/notifications/tool-result` の向き・params・画面が読む結果・error の時の画面）。
+- 子（親と履歴を共有しない軽量モデル）: 子1 docs / state 契約の照合、子2 Host 境界、子3 #27 の 4・5（`gemini-3.8-flash`）。子2 の最初の報告は「`child-host/harness.mjs` を実行した」としたが file が存在せず、未検証として捨て、`gemini-3.8-flash` で出し直した（run 3186）。
+- Host #183 担当から 6 点の回答を受領（bantou の `feature/183-mcp-apps-host`、origin `f5066763`。担当の申告では source を読んだだけで実測なし。親は bantou 側の原文を確かめていない）。
+
+### 確認できた事実
+(3) Host 境界（親が再実行して一致。`.git/kuroco-logs/cand-repack-smoke/child-host/harness.mjs`、362 行、SHA-256 `2bbed6d1…c9b9c0`、終了コード 0。HTML は候補 tgz から install した package の `readResource('ui://kuroco/auth')`）
+- 陽性対照: `ui/initialize` の応答の後、`ui/notifications/initialized` と `tools/call`（`kuroco_auth_status`）を送る。
+- source が親でない応答、送っていない id（99999）の応答、壊れた通知 3 種（jsonrpc 無し / 未知の method / params が文字列）は、例外なし・追加の送信 0 件。
+- 観測: 対話の途中に、別の内容の `ui/notifications/tool-result`（`agents` 付き）を親から入れると、対話の画面が一覧で上書きされる。`mcp-app-html.ts` 55 行目に対話中かどうかの条件が無い事と合う。
+- 観測: `openLink` の URL の印は `ui/open-link` の `params.url` にだけ入り、他の message には入らなかった。
+- `ui/open-link` へ渡る URL は契約側で検査済み: `isOpenableUrl`（`contract/src/auth.ts` 193-200 行目）は userinfo なしの `https:` か loopback の `http:` だけを通し、runtime は Host へ渡す前に `validateAuthInteractionRequest` を通す（`runtime/src/auth.ts` 193 行目）。
+- harness は node:vm と自作の最小 DOM。`ev.source` は同じ runtime 内の object の一致で比べており、`ev.origin`、iframe の sandbox、CSP は再現していない。
+
+Host 担当の回答（未実測・親は未確認）
+- 二重 iframe で、View の `window.parent` は Host ではなく sandbox proxy。proxy は `ev.source` で照合し、proxy → View の targetOrigin は `'*'`。
+- 内側 iframe の sandbox の既定値に `allow-same-origin` が有り、source 上は origin は opaque でない読み。Host が `params.sandbox` に渡す実値と実 origin は未確認。
+- open-link は Host 側でも http / https・userinfo なし・2048 文字以下を検査し、毎回利用者に確認する。
+- Host は `_meta` を削らず View へ渡す。この Host は会話を持たない。Center 側と ledger の扱いは未確認。
+
+(4) `export_conflict` は欠陥ではない（親が `child27/conflict.mjs` 55 行を再実行、終了コード 0）
+- key `main` / value `auth` で `auth` を宣言した manifest は検査を通る。export は `m.key` だけで選ばれ（`sdk.ts` 381-382 行目）、`value` は export 名に使われない（`packages/contract/README.md` 63 行目）ので、衝突しない。修正しない。
+
+(5) `validateAuthInteractionRequest` / `Response` は非公開のままにする
+- `index.ts` 1-2 行目は「ここに列挙した物だけが公開 I/F」とし、c95433a の `index.ts` に該当は 0 件。runtime は `@kuroco/contract/dist/src/internal.js` から import している。公開を求める caller は見つかっていない。
+- 子3 が根拠に挙げた「`auth-contract.md` 38 行目の公開する validate 関数の記述」と「`internal.ts` 18 行目」は、親の grep では確認できなかった（結論の根拠には使っていない）。
+
+### (3) の最小修正案（未実装。sam の判断待ち）
+- targetOrigin の `'*'` は今は変えない。絞れるかは内側 iframe の実 origin 次第で、Host 側の `params.sandbox` の実値と実 origin の実測が要る。
+- 受信の `ev.source === window.parent` は、Host 担当の所見では Host の作り（proxy が親）と合う。
+- 直す候補は 1 点: 対話の応答待ちの間は `ui/notifications/tool-result` による一覧の描き直しをしない（`mcp-app-html.ts` 55 行目に条件を足す）。`packages/runtime/src` の変更になるので、採る場合は候補の作り直しと CG / Host への通知が要る。
+
+### 変更ファイル
+- `docs/auth-contract.md`（+20 行）、`docs/handoff.md`（23:05 の追記とこの追記）。この 2 file を docs-only で commit する。push の結果は次の追記か sam-http への報告に書く。
+- git 管理外: `.git/kuroco-logs/cand-repack-smoke/child-host/harness.mjs`（子2）、`child27/conflict.mjs`（子3）。
+- `packages/*/src`、PR #27、候補 branch は変えていない。
+
+### 未実施・未検証
+- 試験と build は実行していない（変更は文書だけ）。
+- MCP Apps の公式仕様に照らした「opaque sandbox なら origin は null で targetOrigin は `'*'` が必然か」の確認は、親が原文で照合できていない。
+- 実 browser・実 Host（二重 iframe、実 origin）での実測は無い。他 session の拒否は、画面側に session の相関 id が無く、実証できていない（Host 側は app session ごとの closure で分ける、という担当の申告だけ）。
+- 子1 の報告の全項目を親が再確認したわけではない。
+
+### 残作業・阻害要因
+- sam の判断待ち: (3) の最小修正案を採るか。Host 側の `params.sandbox` と実 origin の実測を誰が行うか。
+- D（保護 store の暗号化、試行の期限の公開の口）は新仕様として拡大しない。現状は、保護 store が権限 0600 の file、期限は試行ごとの `expiresAt`、という実装の記録に留める。
+
+### 次に再開する手順
+1. `check_messages` で sam / sam-http / JAI280-TUI の返信を読む。
+2. (3) の修正を採る指示が来たら、`feat/24-auth-runtime` で `mcp-app-html.ts` を直し、`harness.mjs` の 5 番目のケースが上書きされない事と、runtime の試験・build を確かめる。その後、候補を別 branch で作り直し（`candidates/cac9c54` は書き換えない）、CG / Host へ通知する。
+3. 統合は #27 → #28 の順。develop / main / 正式配布の判断は別。

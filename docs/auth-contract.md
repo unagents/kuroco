@@ -177,6 +177,9 @@ export const sonnet = defineModel((options) => ({
 
 - 結果は経路を 2 つに分ける。
   - 通常応答（`content` / `structuredContent`）: model と ledger へ渡してよい物。agent 名、`state`（`interaction` / `done` / `failed` / `pending`）、対話の種類（`request.kind`）、状態（`status.state`）、失敗の `code` と分類だけ。
+    - `state` の意味: `interaction` は対話要求が出ていて応答待ち、`done` は終端（`status` を伴う）、`failed` は終端（`error` を伴う）、`pending` は試行が進行中で、対話要求も終端もまだ無い状態。
+    - 今の adapter では、`kuroco_auth_start` と `kuroco_auth_respond` は対話要求か終端が出るまで、`kuroco_auth_cancel` は終端まで待ってから返す。このため、この 3 つの tool の結果に `pending` は現れない。値は互換のため一覧に残している。
+    - 共通の画面（`ui://kuroco/auth`）は `done` と `interaction` だけを分けて描き、それ以外の `state` は失敗の表示にする。`pending` 専用の表示は無い。
   - 表示用の値（`_meta['kuroco/auth/view']`、key は `AUTH_APP_HOST_VIEW_META_KEY`）: Host の画面にだけ渡す物。上に加えて `attemptId`、`requestId`、`request` の全体（認可 URL・device code）、`status` の全体（`detail` など）、失敗の文面、宣言（`schema`）。画面はここだけを読む。
 - Host は `_meta` を model と ledger へ渡さない。`authAppModelResult(result)` が `_meta` を落とした結果を、`authAppHostView(result)` が表示用の値を返す。
 - tool の引数を ledger へ記録する時は `authAppLedgerArguments(name, args)` を通す。`values` と `response` の中身を落とし、識別子と対話の種類だけを残す。
@@ -184,3 +187,20 @@ export const sonnet = defineModel((options) => ({
 - 応答は、その試行（`attemptId`）のその要求（`requestId`）にだけ届ける。合わない応答・終端の後の応答と取消は `auth_interaction_invalid`。
 - 失敗の時、通常応答は code と分類だけで、文面は表示用の値の `error.message` へだけ載せる。
 - `supports` に無い種類の対話を Plugin が求めたら、その試行は `auth_interaction_unsupported` で終わる。
+
+#### 画面が Host へ求める method と通知
+
+共通の画面（`ui://kuroco/auth`）は、親 window（Host）と `postMessage` の JSON-RPC 2.0 でやり取りする。画面が実際に使うのは次の物だけ（`packages/runtime/src/mcp-app-html.ts`）。Host はこれらを受けられる必要がある。
+
+| method / 通知 | 向き | 種別 | params | 画面が読む結果 | error の時の画面 |
+|---|---|---|---|---|---|
+| `ui/initialize` | 画面 → Host | request | `{ protocolVersion: '2026-01-26', appInfo: { name: 'kuroco-auth', version: '1' }, appCapabilities: {} }` | 中身は読まない（成功したかだけ） | 失敗を表示する。`ui/notifications/initialized` は送らない（「戻る」を押すと `kuroco_auth_status` を呼ぶ） |
+| `ui/notifications/initialized` | 画面 → Host | 通知 | `{}` | 無し | 無し（送った直後に `kuroco_auth_status` を呼ぶ） |
+| `tools/call` | 画面 → Host | request | `{ name, arguments }`。`name` は上の表の tool 4 つ | `result._meta['kuroco/auth/view']` だけ | 失敗を表示する |
+| `ui/open-link` | 画面 → Host | request | `{ url }`。`openLink` の `url`、または `deviceCode` の `verificationUriComplete`（無ければ `verificationUri`） | 中身は読まない（成功したかだけ） | `openLink` は `opened: false` で応答する。`deviceCode` は何もしない |
+| `ui/notifications/tool-result` | Host → 画面 | 通知 | `{ _meta: { 'kuroco/auth/view': { agents, … } } }` | `agents` が有る時だけ一覧を描き直す | 形が合わない通知は無視する |
+
+- request への応答は、画面が送った `id` と同じ `id` の物だけを受ける。`error` を持つ応答は失敗として扱い、Host の error の文面は画面に出さない。
+- 画面は、`ev.source` が親 window でない message と、`jsonrpc` が `'2.0'` でない message を無視する。
+- 応答が来ない時の期限は画面側に無い（待ち続ける）。
+- iframe の載せ方（sandbox、origin）と `postMessage` の送り先の扱いは、この節では定めていない（10 節の未確定に準じる。Host との照合中）。
