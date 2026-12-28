@@ -4,9 +4,10 @@ import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   ASSET_MANIFEST_FILE, IssueCollector, KurocoError, PLUGIN_ID_PATTERN, SHA256_PATTERN, VERSION_PATTERN,
-  checkAssetModels, checkOptions, isModelExport, isObject, isReservedName, validateAssetManifest,
-  type Model, type Options,
+  bindModel, checkAssetModels, checkOptions, isModelExport, isObject, isReservedName, validateAssetManifest, validateAuthSchema,
+  type AgentAuthHandle, type AuthSchema, type AuthSecret, type Model, type Options,
 } from '@kuroco/contract/dist/src/internal.js'
+import { authHandle, readSecret, type AuthTarget } from './auth.js'
 import { isObj, type ResolveSourceAccess } from './config.js'
 import { checkHttpsUrl, errText, fetchAllowed } from './fetch.js'
 import { publishPack } from './publish.js'
@@ -14,7 +15,12 @@ import { gunzipLimited, parseTar } from './tar.js'
 
 export type ModelKey = string
 export type ModelInfo = { key: string; value: string; contextWindow?: number }
-export type AgentInfo = { models: readonly ModelInfo[]; defaultModel: ModelKey }
+export type AgentInfo = {
+  models: readonly ModelInfo[]
+  defaultModel: ModelKey
+  /** 認証の窓口。宣言の無い Plugin は schema が null で、status は unsupported。 */
+  auth: AgentAuthHandle
+}
 /** key ごとの、options を束縛済みのモデル生成関数。 */
 export type AgentExports = Record<ModelKey, () => Model>
 
@@ -37,6 +43,8 @@ export interface TestOverrides {
   /** repo URL から、現在のリリースを返す API の URL を作る。既定は GitHub の releases/latest。 */
   resolveReleaseUrl?: (repoUrl: string) => string
   limits?: Partial<SdkLimits>
+  /** 認証の試行の期限（ms）。 */
+  authTimeoutMs?: number
 }
 
 export interface KurocoSDK {
@@ -50,8 +58,13 @@ export interface KurocoSDK {
   configure(baseDir: string): void
 }
 
-interface RegisteredAgent { source: string; version: string; sha256: string; entry: string; models: ModelInfo[]; defaultModel: string }
-interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess: ResolveSourceAccess | undefined; resolveReleaseUrl: (repoUrl: string) => string; limits: SdkLimits }
+interface RegisteredAgent { source: string; version: string; sha256: string; entry: string; models: ModelInfo[]; defaultModel: string; auth?: AuthSchema }
+interface Config { manifestPath: string; agentsDir: string; resolveSourceAccess: ResolveSourceAccess | undefined; resolveReleaseUrl: (repoUrl: string) => string; limits: SdkLimits; authTimeoutMs: number }
+
+/** 認証の試行の既定の期限。 */
+const AUTH_TIMEOUT_MS = 10 * 60 * 1000
+/** Framework が export に付ける束縛の入口（bindModel が使う）。これを持たない旧 Framework の export は、束縛なしで生成する。 */
+const MODEL_BIND = Symbol.for('kuroco.framework.modelBind')
 
 const LIMIT_KEYS = ['maxReleaseBytes', 'maxArchiveBytes', 'maxExtractedBytes', 'maxEntries'] as const
 const NL = String.fromCharCode(10)
@@ -127,7 +140,7 @@ function parseRegistry(raw: string): Map<string, RegisteredAgent> {
   for (const [name, v] of Object.entries(json['agents'])) {
     if (!PLUGIN_ID_PATTERN.test(name) || isReservedName(name) || !isObject(v)) throw invalidRegistry(`invalid agent: ${name}`)
     for (const k of Object.keys(v)) {
-      if (!['source', 'version', 'sha256', 'entry', 'models', 'defaultModel'].includes(k)) throw invalidRegistry(`${name}: unknown key ${k}`)
+      if (!['source', 'version', 'sha256', 'entry', 'models', 'defaultModel', 'auth'].includes(k)) throw invalidRegistry(`${name}: unknown key ${k}`)
     }
     const m = checkAssetModels(new IssueCollector(), name, v)
     const { source, version, sha256, entry } = v
@@ -135,7 +148,10 @@ function parseRegistry(raw: string): Map<string, RegisteredAgent> {
       || typeof sha256 !== 'string' || !SHA256_PATTERN.test(sha256) || typeof entry !== 'string' || !isAbsolute(entry)) {
       throw invalidRegistry(`invalid agent: ${name}`)
     }
-    out.set(name, { source, version, sha256, entry, models: m.models, defaultModel: m.defaultModel })
+    const auth = v['auth'] === undefined ? undefined : validateAuthSchema(v['auth'])
+    if (auth !== undefined && !auth.ok) throw invalidRegistry(`${name}: invalid auth`)
+    const base = { source, version, sha256, entry, models: m.models, defaultModel: m.defaultModel }
+    out.set(name, auth === undefined ? base : { ...base, auth: auth.value })
   }
   return out
 }
@@ -250,8 +266,11 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
     resolveSourceAccess: undefined,
     resolveReleaseUrl: githubLatestReleaseUrl,
     limits: { maxReleaseBytes: 1 << 20, maxArchiveBytes: 256 * (1 << 20), maxExtractedBytes: 1024 * (1 << 20), maxEntries: 20000 },
+    authTimeoutMs: AUTH_TIMEOUT_MS,
   }
   const initial = cfg
+  /** 進行中の認証試行（配置先 + agent ごとに 1 つ）。この SDK instance で 1 つ。 */
+  const attempts = new Map<string, symbol>()
 
   function placement(c: Config, o: Record<string, unknown>): { manifestPath: string; agentsDir: string } {
     return o['baseDir'] === undefined ? { manifestPath: c.manifestPath, agentsDir: c.agentsDir } : placeOf(o['baseDir'])
@@ -295,14 +314,44 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
     return { url: one.url, sha256 }
   }
 
-  function infoOf(a: RegisteredAgent): AgentInfo {
-    return Object.freeze({ models: Object.freeze(a.models.map((m) => Object.freeze({ ...m }))), defaultModel: a.defaultModel })
+  /** 入口を検査してから import する（認証の実装の読み込み用。createAgent と同じ検査）。 */
+  async function importEntry(c: Config, name: string, a: RegisteredAgent): Promise<Record<string, unknown>> {
+    checkTrustedEntry(c.agentsDir, name, a)
+    let mod: Record<string, unknown>
+    try { mod = await import(pathToFileURL(a.entry).href) as Record<string, unknown> } catch (e) {
+      throw new KurocoError('load', 'import_failed', errText(e), { cause: e })
+    }
+    checkTrustedEntry(c.agentsDir, name, a)
+    return mod
+  }
+
+  /** 認証の対象。照会した時点の配置先に固定し、台帳は使うたびに読み直す。 */
+  function authTarget(c: Config, name: string): AuthTarget {
+    return {
+      key: c.manifestPath + NL + name,
+      name,
+      manifestPath: c.manifestPath,
+      timeoutMs: c.authTimeoutMs,
+      lookup: () => {
+        const a = readRegistry(c.manifestPath).get(name)
+        if (a === undefined) throw bad('unknown_agent', `agent is not registered: ${name}`)
+        return { source: a.source, schema: a.auth ?? null, load: () => importEntry(c, name, a) }
+      },
+    }
+  }
+
+  function infoOf(c: Config, name: string, a: RegisteredAgent): AgentInfo {
+    return Object.freeze({
+      models: Object.freeze(a.models.map((m) => Object.freeze({ ...m }))),
+      defaultModel: a.defaultModel,
+      auth: authHandle(authTarget(c, name), a.auth ?? null, attempts),
+    })
   }
 
   const sdk: KurocoSDK = {
     get agents(): Readonly<Record<string, AgentInfo>> {
       const out = Object.create(null) as Record<string, AgentInfo>
-      for (const [name, a] of readRegistry(cfg.manifestPath)) out[name] = infoOf(a)
+      for (const [name, a] of readRegistry(cfg.manifestPath)) out[name] = infoOf(cfg, name, a)
       return Object.freeze(out)
     },
 
@@ -326,13 +375,16 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
       // これは検出で、防止ではない: 差し替えられた code の最上位は import の時点で既に実行されている。中身の書き換えも検出しない（配置先へ書ける主体が信頼の境界）
       checkTrustedEntry(c.agentsDir, name, a)
       const out = Object.create(null) as AgentExports
+      // 保護 store の読み取りは、この agent（配置先・名前・配布元）に固定して、生成する model instance ごとに束縛する。export・module へは持たせない
+      const host = Object.freeze({ credential: async (): Promise<AuthSecret | null> => readSecret(c.manifestPath, name, a.source) })
       for (const m of a.models) {
         // export は key の名前だけで選ぶ。value（実モデル名）の export へは代替しない。別名もそれぞれ自分の key の export が要る
         const exp = hasOwn(mod, m.key) ? mod[m.key] : undefined
         if (!isModelExport(exp)) {
           throw new KurocoError('contract', 'invalid_export', `${name}: the export for model ${JSON.stringify(m.key)} is missing or was not created with defineModel`)
         }
-        out[m.key] = () => exp(bound)
+        const bindable = typeof (exp as unknown as Record<symbol, unknown>)[MODEL_BIND] === 'function'
+        out[m.key] = bindable ? () => bindModel(exp, bound, host) : () => exp(bound)
       }
       return Object.freeze(out)
     },
@@ -383,8 +435,10 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
         // 同じ配布元の更新: 新しいアセットに無くなったエージェントは台帳から外す
         for (const [name, cur] of reg) if (cur.source === source && !hasOwn(manifest.agents, name)) reg.delete(name)
         for (const name of names) {
-          const a = manifest.agents[name] as { entry: string; models: ModelInfo[]; defaultModel: string }
-          reg.set(name, { source, version: manifest.version, sha256: archive.sha256, entry: join(dir, a.entry), models: a.models, defaultModel: a.defaultModel })
+          const a = manifest.agents[name] as { entry: string; models: ModelInfo[]; defaultModel: string; auth?: AuthSchema }
+          const next = { source, version: manifest.version, sha256: archive.sha256, entry: join(dir, a.entry), models: a.models, defaultModel: a.defaultModel }
+          // 認証の宣言は台帳へ写す（import せずに照会できるようにする）。秘密は台帳へ書かない
+          reg.set(name, a.auth === undefined ? next : { ...next, auth: a.auth })
         }
         writeRegistry(place.manifestPath, reg)
       })
@@ -408,8 +462,8 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
 
   /** 試験専用（自己署名の fixture 用）: 取得の可否・リリース URL の解決・容量制限を差し替える。null で既定へ戻す。index.ts からは export しない。 */
   function setTestOverrides(config: TestOverrides | null): void {
-    if (config === null) { cfg = { ...cfg, resolveSourceAccess: initial.resolveSourceAccess, resolveReleaseUrl: initial.resolveReleaseUrl, limits: { ...initial.limits } }; return }
-    const o = keysOf(config, 'config', ['resolveSourceAccess', 'resolveReleaseUrl', 'limits'])
+    if (config === null) { cfg = { ...cfg, resolveSourceAccess: initial.resolveSourceAccess, resolveReleaseUrl: initial.resolveReleaseUrl, limits: { ...initial.limits }, authTimeoutMs: initial.authTimeoutMs }; return }
+    const o = keysOf(config, 'config', ['resolveSourceAccess', 'resolveReleaseUrl', 'limits', 'authTimeoutMs'])
     const next: Config = { ...cfg, limits: { ...cfg.limits } }
     for (const k of ['resolveSourceAccess', 'resolveReleaseUrl'] as const) {
       const f = o[k]
@@ -424,6 +478,11 @@ function createSdk(): { sdk: KurocoSDK; setTestOverrides: (config: TestOverrides
       if (n === undefined) continue
       if (typeof n !== 'number' || !Number.isSafeInteger(n) || n <= 0) throw bad('invalid_config', `limits.${k} must be a finite positive integer`)
       next.limits[k] = n
+    }
+    const t = o['authTimeoutMs']
+    if (t !== undefined) {
+      if (typeof t !== 'number' || !Number.isSafeInteger(t) || t <= 0) throw bad('invalid_config', 'authTimeoutMs must be a finite positive integer')
+      next.authTimeoutMs = t
     }
     cfg = next
   }

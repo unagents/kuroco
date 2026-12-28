@@ -1,6 +1,6 @@
 # 認証の共通契約（#23 AUTH-K）
 
-状態: 契約候補（型・検査・合成 fixture）。runtime の実装（試行管理・保護 store・MCP App adapter・`AgentInfo.auth`）は #24。
+状態: 契約候補（型・検査・合成 fixture）は #23。runtime の実装（試行管理・保護 store・MCP App adapter・`AgentInfo.auth`）は #24 で、11 節に書く。どちらも合成 fixture での検証だけで、実 Host・実 OAuth・実 CLI では未検証。
 正本の型は `packages/contract/src/auth.ts`、fixture は `packages/contract/fixtures/auth/`、試験は `packages/contract/test/auth.ts`。
 
 ## 1. 前提（2026-12-28 の合意）
@@ -136,7 +136,46 @@ export const sonnet = defineModel((options) => ({
 
 ## 10. この契約候補で未確定・未検証の物
 
-- 保護 store の実体（保存先・権限・暗号化の要否）と、model instance へ読み取りを束縛する実装。
-- 試行の既定の期限。
-- MCP App adapter の tool / resource の名前と HTML。
+- 保護 store の暗号化の要否（#24 の実装は権限で守る平文の JSON。11.1）。
+- 試行の期限を利用側が設定する公開の口（#24 は既定値と試験用の上書きだけ。11.2）。
+- 共通 MCP App の HTML と実 Host の MCP Apps 実装との適合（11.3 の名前と HTML は #24 の候補で、実 Host では未実測）。
 - 実 OAuth・実 CLI・実 Host（Bantou / CodeGraph）での実測。ここの試験は合成 fixture だけ。
+
+## 11. runtime の実装（#24）
+
+実装は `packages/runtime/src/auth.ts`（試行・保護 store）、`packages/runtime/src/sdk.ts`（台帳・`AgentInfo.auth`・model instance への束縛）、`packages/runtime/src/mcp-app.ts` と `mcp-app-html.ts`（共通 MCP App adapter）。試験は `packages/runtime/test/auth.ts`。
+
+### 11.1 台帳と保護 store
+
+- `loadAgent` は配布 manifest の `auth` 宣言を台帳（`agents.json`）へ写すだけで、認証は始めない。戻り値は `Promise<void>` のまま。
+- `kuroco.agents[name].auth` は `schema`（台帳の宣言。Plugin を import せずに読める）/ `status()` / `authenticate(input, interaction)`。
+- 保護 store は `<baseDir>/.kuroco/auth/<agent>.json`。dir は 0700、file は 0600 で、一時 file へ書いてから rename で置き換える。暗号化はしていない。
+- 読み取りの時、他の利用者から読める権限の file・通常 file でない物は `auth_store_unavailable` にする（Windows では権限の検査をしない）。
+- 保存には配布元（source）を一緒に記録し、配布元が違う登録へは秘密を返さない。
+- Plugin の `store.set` / `clear` は試行の中に留め、試行が正常に終わった時だけ保護 store へ確定する。失敗・取消・期限では保護 store を変更しない。
+- `createAgent` は、生成する model instance ごとに、その agent（配置先・名前・配布元）の保護 store の読み取りだけを束縛する。
+
+### 11.2 試行
+
+- 試行は配置先 + agent ごとに同時に 1 つ。2 つ目は `auth_attempt_conflict`。
+- 既定の期限は 10 分（`auth_timeout`）。公開の設定項目は無く、試験用の上書き（`authTimeoutMs`）だけがある。
+- Host の `interaction.signal` の abort は `auth_cancelled`。終端の後に届いた対話の応答は捨てる。
+- Plugin・Host が投げた物のうち、認証の失敗コード以外は文面を引き継がず `auth_failed` に揃える。
+
+### 11.3 共通 MCP App adapter
+
+- 入口は subpath `@kuroco/runtime/mcp-app` の `createAuthMcpApp(kuroco, { supports? })`。`@kuroco/runtime` の実行時 export は `kuroco` だけのまま。
+- 独立した MCP server ではない。Host が自分の MCP server へ、返り値の `tools` / `resources` / `callTool` / `readResource` を載せる。Host の終了時は `close()` で進行中の試行を取り消す。
+- resource は `ui://kuroco/auth`（`text/html;profile=mcp-app`）の 1 枚だけ。画面は宣言（`AuthSchema`）と対話要求から組み立て、Plugin は HTML を出さない。
+
+| tool | 見える先 | 役割 |
+|---|---|---|
+| `kuroco_auth_status` | model・app | 宣言と状態の照会（秘密を返さない） |
+| `kuroco_auth_start` | app だけ | `agent` / `method` / `values` で試行を始める |
+| `kuroco_auth_respond` | app だけ | `attemptId` / `requestId` / `response` で今の対話要求へ答える |
+| `kuroco_auth_cancel` | app だけ | `attemptId` の試行を取り消す |
+
+- 結果の `structuredContent` は `state`（`interaction` / `done` / `failed` / `pending`）と `attemptId`。`interaction` は `requestId` と `request` を持つ。
+- 応答は、その試行（`attemptId`）のその要求（`requestId`）にだけ届ける。合わない応答・終端の後の応答と取消は `auth_interaction_invalid`。
+- 失敗の時、model から見える文面（`content`）は code だけで、文面は `structuredContent.error` へだけ載せる。
+- `supports` に無い種類の対話を Plugin が求めたら、その試行は `auth_interaction_unsupported` で終わる。

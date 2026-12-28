@@ -4,7 +4,11 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-export const PUBLIC_CONTRACT_EXPORTS = ['KurocoError', 'MESSAGE_KINDS', 'defineModel', 'validateMessage']
+// 認証の共通契約（#23）で公開入口へ足した export を含む。packages/contract/test/framework.ts の PUBLIC_EXPORTS と同じ並び
+export const PUBLIC_CONTRACT_EXPORTS = [
+  'AUTH_ERRORS', 'AUTH_EXPORT_NAME', 'AUTH_INTERACTION_KINDS', 'AUTH_STATES', 'KurocoError', 'MESSAGE_KINDS', 'authError', 'defineAuth',
+  'defineModel', 'validateAuthInput', 'validateAuthSchema', 'validateAuthStatus', 'validateMessage',
+]
 const AGENT = 'public-agent'
 const MODELS = [{ key: 'Model P', value: 'model_p', contextWindow: 200000 }, { key: 'Model Q', value: 'model_q' }]
 const DEFAULT_MODEL = 'Model P'
