@@ -801,3 +801,35 @@ Host 担当の回答（未実測・親は未確認）
 1. `check_messages` で sam / sam-http の指示を読む。
 2. この引継ぎを develop へ載せる指示が来たら、`git log origin/develop..origin/docs/24-close-handoff -- docs/handoff.md` で追記の commit を確かめ、新しい PR にするか `gh pr reopen 31` で戻す。
 3. 親 #23 の合流・配布・後始末は親の担当。main・workflow・正式公開には触れない。
+
+## 2026-12-29 09:15 JST 追記（最新）: board の bb-jb5679 へ現状を返信、sam-http へ結果報告（#24）
+
+対象: repo unagents/kuroco、枝 `docs/24-close-handoff`（worktree `.git/kuroco-logs/fix24-doc-wt`）。この節が最新。上の 08:48 JST の節までは過去の経緯。
+
+### 実施内容
+- sam-http へ 23:47Z の指示の結果報告を送信した（PR #31 を未 merge で Close、枝は残置、Development リンクは未補完、develop 上の引継ぎは Close 前の追記が最新である事）。返信は未着。
+- bantou-board の指示 bb-jb5679（旧 bb-2zd2v5 の質問整理と現状返信。再作業・新規指示なし）を 2026-12-29T00:13Z に受領し、board へ返信を送信した。code・PR・issue の変更はしていない。
+
+### board へ返した整理（履歴の記録と最後の読み戻しに基づく）
+- 回答済み: 配布経路は過去と同じ GitHub 候補方式（`candidates/<source SHA>/` に tgz・SHA256SUMS・SOURCE）、private:true 維持、npm publish・tag・Release なし。版数は 0.1.0。`[skip ci]`・workflow 設定変更・main への merge / push / tag は不可。#27 / #28 は Actions 起動なしで develop へ統合済み。#29 は版別 URL の同一視を現時点で認めず、コード変更なし（実証は #29 と bantou PR #206 に記録済み）。PR #31 は merge せず Close、枝は残す。
+- 承認待ち: main の workflow の指定無効化の承認。Close 後の引継ぎ 3 節（とこの節）を develop へ載せるかどうか（当方から照会、未回答）。
+- 未達: 実 Host での受入、正式配布、実 browser・実 Host・Bun での `busy` の検査、#24 と PR の Development リンク。
+
+### 確認できた事実（08:48 JST の読み戻し時点。この節の作業では再取得していない）
+- #24=CLOSED、#23=OPEN、#29=OPEN、PR #31=CLOSED（mergedAt は null）。develop=d93eac4、main=cc5e1b7。Actions の最新 run は 2026-12-22T03:59:18Z の 50967921564。
+
+### 変更ファイル
+- `docs/handoff.md`（この節の追記だけ）。
+
+### 検証
+- 実施: board と sam-http への送信は、道具の応答（Message sent）で確認した。
+- 未実施: `d93eac4` からの tgz の作り直しと digest 比較、`09bb917` / `d93eac4` での受入の再実行、実 browser・実 Host・Bun での `busy` の検査。board の指示が再作業なしのため行っていない。
+
+### 残作業・阻害要因
+- main の workflow の承認が無い間は、main・workflow・正式公開に触れない。
+- Development リンクは、GraphQL に該当の mutation が見当たらず、Web 画面の操作手段も無いため未補完。
+
+### 再開の手順
+1. `check_messages` で sam-http / bantou-board の返信を読む。
+2. develop へ引継ぎを載せる指示が来たら、この枝（`docs/handoff.md` だけの差分）から PR を作り直す。
+3. workflow の承認が来たら、その指示の範囲で正式配布の手順を確認してから進める。
