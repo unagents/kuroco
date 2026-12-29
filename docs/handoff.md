@@ -833,3 +833,32 @@ Host 担当の回答（未実測・親は未確認）
 1. `check_messages` で sam-http / bantou-board の返信を読む。
 2. develop へ引継ぎを載せる指示が来たら、この枝（`docs/handoff.md` だけの差分）から PR を作り直す。
 3. workflow の承認が来たら、その指示の範囲で正式配布の手順を確認してから進める。
+
+## 2026-12-29 09:15 JST 追記（最新）: sam-http の回答を受領、develop への doc merge は不要、承認と実 Host 受入の通知待ち（#24）
+
+対象: repo unagents/kuroco、枝 `docs/24-close-handoff`（worktree `.git/kuroco-logs/fix24-doc-wt`）。この節が最新。上の 09:15 JST の節までは過去の経緯。
+
+### 実施内容
+- sam-http の 2026-12-29T00:15:16Z の回答を受領した。code・PR・issue の変更、他者への送信はしていない。
+
+### 確認できた事実（sam-http の回答の内容）
+- Close 後の引継ぎの節は、Issue の Close 記録と未 merge の枝（この枝）で保全済みとし、develop への追加の doc merge は不要。09:15 JST の節で「承認待ち」とした「develop へ載せるかどうか」は、これで回答済み（載せない）。
+- 新規作業なし。workflow の指定承認と実 Host 受入の通知が来るまで、goal 未完のままターンを終了してよい。
+
+### 変更ファイル
+- `docs/handoff.md`（この節の追記だけ）。
+
+### 検証
+- 実施: この節の追記後、既存部分が不変である事と、remote の枝の SHA を確認する（結果は commit 時の出力）。
+- 未実施: #24 / #23 / #29 / PR #31 の状態の再取得（08:48 JST の読み戻しが最後）、`d93eac4` からの tgz の作り直しと digest 比較、実 browser・実 Host・Bun での `busy` の検査。
+
+### 残作業・阻害要因（goal は未完）
+- 承認待ち: main の workflow の指定無効化の承認。受領まで main・workflow・正式公開に触れない。
+- 未達: 実 Host での受入、正式配布。
+- 未補完: #24 と PR の Development リンク（GraphQL に該当の mutation が見当たらず、Web 画面の操作手段も無い）。
+
+### 再開の手順
+1. `check_messages` で sam-http / bantou-board の通知（workflow の指定承認、実 Host 受入）を読む。
+2. workflow の承認が来たら、その指示の範囲で正式配布の手順を確認してから進める。
+3. 実 Host 受入の通知が来たら、結果を #23 / 下流の担当と照合し、不一致が在れば根拠付きで sam-http へ報告する。
+4. この枝を develop へ merge しない（sam-http の 00:15Z の回答）。
