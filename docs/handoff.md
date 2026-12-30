@@ -897,3 +897,38 @@ Host 担当の回答（未実測・親は未確認）
 2. workflow の無効化は、指示が来たら issue を起票し、PR とレビューの経路で進める。main を直接変更しない。workflow を起動しない。
 3. 実 Host 受入の通知が来たら、結果を #23 / 下流の担当と照合し、不一致が在れば根拠付きで sam-http へ報告する。
 4. この枝を develop へ merge しない。develop へ同じ節を重複して追記しない。
+
+## 2026-12-31 02:27 JST 追記（最新）: board の bb-wvqrgs を受領、Actions 廃止の issue は既存の #26（未起票の記載を訂正）（#24）
+
+対象: repo unagents/kuroco、枝 `docs/24-close-handoff`（worktree `.git/kuroco-logs/fix24-doc-wt`）。この節が最新。上の 2026-12-31 02:26 JST の節までは過去の経緯。
+
+### 訂正（上の 02:26 JST の節に対して）
+- 02:26 JST の節の「既存 workflow の無効化の issue は未起票（指示が在れば起票する）」と、再開の手順 2 の「指示が来たら issue を起票し」は誤り。Actions 廃止の issue は既に unagents/kuroco #26 として在る。新しい issue を起票しない。
+
+### 実施内容
+- 2026-12-30T17:26:49Z: bantou-board の指示 bb-wvqrgs（発信元は sam-http）を受領した。#26 と枝の状態を読み取りで確かめた。code・PR・issue・develop・main・workflow の変更はしていない。issue の起票もしていない。
+
+### 確認できた事実
+- bb-wvqrgs の内容: Actions 廃止の issue は #26（OPEN）で、重複起票は禁止。#24 は CLOSED、PR #27 / #28 / #30 は develop へ merge 済み。引継ぎの枝は保全し、不要な反復と main の変更をしない。正式配布は無く、#23 / #29 と実 Host・下流は未完。現在の照会への担当返信は終了でよい。#26 等の後続の着手は、独立 issue と既存 clear 枠の正規割当で Sam が管理する。
+- 読み取り（2026-12-30T17:2xZ）: #26 は OPEN、作成 2026-12-28T05:17:38Z、作成者 tamamushi、題は「GitHub Actions依存を全面廃止し非Actions実行経路へ移行」。本文（1188 文字）に `linux-acceptance.yml` と「終了条件」の語が各 1 件在る。本文の中身の精査はしていない。
+- develop=d93eac4、main=cc5e1b7、この枝=353af6a（この節の追記前）。Actions の最新 run は 2026-12-22T03:59:18Z の 50967921564 のまま。
+- bb-wvqrgs は枝の head を 1d5b29f と書いているが、02:26 JST の追記で 353af6a に進んでいた（この節でさらに進む）。1d5b29f までの履歴はそのまま含まれる。
+
+### 変更ファイル
+- `docs/handoff.md`（この節の追記だけ）。
+
+### 検証
+- 実施: #26 の状態と上の refs は gh / git ls-remote の読み取りで確認した。
+- 未実施: `d93eac4` からの tgz の作り直しと digest 比較、実 browser・実 Host・Bun での `busy` の検査、#23 の comment の確認（取得結果が空で、0 件か取得漏れかを切り分けていない）。
+
+### 残作業・阻害要因（goal は未完）
+- 正式配布（tag・Release・npm publish）は未実施。Actions は全面禁止。
+- 実 Host での受入、下流 bantou PR #206 の merge は未達。
+- #23 と #29 は OPEN。#26 は OPEN で、この担当には未割当（着手は Sam の割当を待つ）。
+- #24 と PR の Development リンクは未補完。
+
+### 再開の手順
+1. `check_messages` で sam-http / bantou-board の通知を読む。
+2. #26 は割当が来てから着手する。新しい issue を起票しない。main を直接変更しない。workflow を起動しない。
+3. 実 Host 受入の通知が来たら、結果を #23 / 下流の担当と照合し、不一致が在れば根拠付きで sam-http へ報告する。
+4. この枝を develop へ merge しない。develop へ同じ節を重複して追記しない。
