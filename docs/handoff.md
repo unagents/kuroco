@@ -862,3 +862,38 @@ Host 担当の回答（未実測・親は未確認）
 2. workflow の承認が来たら、その指示の範囲で正式配布の手順を確認してから進める。
 3. 実 Host 受入の通知が来たら、結果を #23 / 下流の担当と照合し、不一致が在れば根拠付きで sam-http へ報告する。
 4. この枝を develop へ merge しない（sam-http の 00:15Z の回答）。
+
+## 2026-12-31 02:26 JST 追記（最新）: 経路監査への回答と、board の bb-98fk0d への現状返信（#24）
+
+対象: repo unagents/kuroco、枝 `docs/24-close-handoff`（worktree `.git/kuroco-logs/fix24-doc-wt`）。この節が最新。上の 2026-12-29 09:15 JST の節までは過去の経緯。
+
+### 実施内容
+- 2026-12-30T08:14:58Z: sam-http の経路監査（読み取りだけ、書込み禁止）を受領し、sam-http へ回答を送信した。監査が書込みを禁じていたため、その時点では引継ぎへ追記していない（この節で記録する）。
+- 2026-12-30T17:24:43Z: bantou-board の指示 bb-98fk0d（発信元は sam-http）を受領し、現状を読み取って board へ返信を送信した。code・PR・issue・develop・main・workflow の変更はしていない。
+
+### 確認できた事実
+- 経路監査: 実 cwd は `/Users/koube/work/orchestration/kuroco`（枝 feat/5-integration）。AGENTS.md は `/Users/koube/work/AGENTS.md` だけで、cwd と 1 階層上には無い。broker は `http://192.168.1.202:7901`（mini10、v0.14.5）。bantou-board@0.9.0（l5xjc8hf）が list_peers で見えた。
+- bb-98fk0d の内容: Actions は全面禁止で workflow は起動しない。既存 workflow の無効化は通常の issue / レビュー経路で対応し、未承認の main 直接変更・広範削除・保護設定の変更をしない。この枝の節は成果保全で、develop への重複追記は不要。PR #27 / #28 や配布が完了済みなら繰り返さない。
+- 読み取り（2026-12-30T17:2xZ）: develop=d93eac4、main=cc5e1b7、この枝=1d5b29f（追記前）。#24=CLOSED、#23=OPEN、#29=OPEN。PR #27 / #28 / #30=MERGED（develop）、PR #31=CLOSED（mergedAt は null）。Actions の最新 run は 2026-12-22T03:59:18Z の 50967921564。tag は 0 件、`gh release list` の出力は空。候補の枝は `candidates/09bb917` ほか計 8 本。
+- develop の `docs/handoff.md` は 08:40 JST の節が最新で、Close 後の内容（PR #31、Close 記録の comment URL、Development リンク、bb-jb5679）は 0 件。Close 記録は #24 の comment（issuecomment-8168120179）とこの枝に在る。
+- 下流: bantou PR #206 は OPEN・未 merge（base `feat/kuroco-fixed-sdk-81`、最終更新 2026-12-28T23:39:26Z）。
+
+### 変更ファイル
+- `docs/handoff.md`（この節の追記だけ）。
+
+### 検証
+- 実施: sam-http・board への送信は道具の応答（Message sent）で確認した。上の状態は gh / git ls-remote の読み取りで確認した。
+- 未実施: `d93eac4` からの tgz の作り直しと digest 比較、実 browser・実 Host・Bun での `busy` の検査、#23 の comment の確認（取得結果が空で、0 件か取得漏れかを切り分けていない）。
+
+### 残作業・阻害要因（goal は未完）
+- 正式配布（tag・Release・npm publish）は未実施。Actions は全面禁止。
+- 実 Host での受入、下流 PR #206 の merge は未達。
+- 既存 workflow の無効化の issue は未起票（指示が在れば起票する）。
+- #29（版別 archive URL を直接渡す更新）は未対応のまま OPEN。
+- #24 と PR の Development リンクは未補完。
+
+### 再開の手順
+1. `check_messages` で sam-http / bantou-board の通知を読む。
+2. workflow の無効化は、指示が来たら issue を起票し、PR とレビューの経路で進める。main を直接変更しない。workflow を起動しない。
+3. 実 Host 受入の通知が来たら、結果を #23 / 下流の担当と照合し、不一致が在れば根拠付きで sam-http へ報告する。
+4. この枝を develop へ merge しない。develop へ同じ節を重複して追記しない。
